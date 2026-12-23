@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { cnb, parseIssueUrl, repoPath } from "../server/cnb.ts";
+import { cnb, parseIssueUrl, remoteRepoPath, repoPath } from "../server/cnb.ts";
 import { describe, findIssue, issueOperation, selectGitRepository, startIssue, type Workspace } from "../server/workspaces.ts";
 
 const repository = { id: "90071992547409939", path: "team/sub/project", webUrl: "https://cnb.cool/team/sub/project" };
@@ -14,9 +14,19 @@ const requestId = "create-issue-first-intent";
 
 test("CNB URLs preserve subgroup paths and reject credential-bearing manual links", () => {
   assert.equal(repoPath("https://cnb.cool/team/sub/project.git"), repository.path);
+  assert.equal(repoPath("https://git.cnb.cool/team/sub/project.git"), repository.path);
+  assert.equal(repoPath("https://git.cnb.cool/team/sub/project"), repository.path);
   assert.equal(repoPath("https://cnb:fake-remote-value@cnb.cool/team/sub/project.git", true), repository.path);
+  assert.equal(repoPath("https://cnb:fake-remote-value@git.cnb.cool/team/sub/project.git", true), repository.path);
   assert.throws(() => repoPath("https://cnb:fake-remote-value@cnb.cool/team/sub/project.git"), /HTTPS/);
   assert.throws(() => repoPath("https://cnb.cool.evil.example/team/project"), /HTTPS/);
+  assert.throws(() => repoPath("https://evil.git.cnb.cool/team/project"), /HTTPS/);
+  assert.equal(remoteRepoPath("https://git.cnb.cool/team/sub/project"), repository.path);
+  assert.equal(remoteRepoPath("git@cnb.cool:team/sub/project.git"), repository.path);
+  assert.equal(remoteRepoPath("git@git.cnb.cool:team/sub/project.git"), repository.path);
+  assert.equal(remoteRepoPath("ssh://git@git.cnb.cool/team/sub/project.git"), repository.path);
+  assert.equal(remoteRepoPath("git@cnb.cool.evil.example:team/project.git"), null);
+  assert.equal(remoteRepoPath("https://github.com/team/project.git"), null);
   assert.deepEqual(parseIssueUrl(`${repository.webUrl}/-/issues/42#note`), { path: repository.path, number: "42" });
   assert.equal(parseIssueUrl(`${repository.webUrl}/-/pulls/42`), null);
 });

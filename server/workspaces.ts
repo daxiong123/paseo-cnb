@@ -1,10 +1,9 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { URL } from "node:url";
 import { promisify } from "node:util";
 import { association, issueKey } from "../shared/cnb.ts";
-import { issueText, repoPath, type Repository } from "./cnb.ts";
+import { issueText, remoteRepoPath, type Repository } from "./cnb.ts";
 
 export type Paseo = PluginHandlerContext["paseo"];
 export type Workspace = NonNullable<Awaited<ReturnType<ReturnType<Paseo["workspaces"]["ref"]>["refresh"]>>>;
@@ -39,7 +38,8 @@ export async function cnbRemotes(project: GitProject) {
     git(project.projectRootPath, ["remote", "get-url", "--all", "--", name])));
   const paths = new Set<string>();
   for (const url of remotes.flatMap((value) => value.split("\n"))) {
-    if (URL.parse(url)?.origin === "https://cnb.cool") paths.add(repoPath(url, true));
+    const parsed = remoteRepoPath(url);
+    if (parsed) paths.add(parsed);
   }
   return [...paths];
 }
