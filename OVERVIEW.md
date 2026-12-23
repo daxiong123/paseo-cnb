@@ -1,17 +1,18 @@
 # Better Paseo CNB
 
-Better Paseo CNB brings CNB issues, pull requests (PRs), and build checks into Paseo. Use the **CNB inbox (CNB 待办)** in the sidebar to find work across repositories, and the **CNB** workspace panel to work on issues and review PRs. The plugin interface is available only in Simplified Chinese.
+Better Paseo CNB brings CNB issues, pull requests (PRs), and build checks into Paseo. Use **CNB 待办** in the sidebar to triage work across repositories, and the **CNB** workspace panel to work on issues and review PRs. The plugin interface is available in Simplified Chinese.
 
 ## Connect to CNB
 
 The daemon host needs Paseo 0.17.4 or later, Git, and a stable release of cnb-cli 1.24.14 or later. Sign in with `cnb login --host cnb.cool` as the system user running the daemon, then select **检查连接** under **Settings → Plugins → Better Paseo CNB → CNB 连接**. For a remote daemon, run the login command on the remote host. If the daemon cannot find the CLI, set `CNB_CLI_PATH` in its environment to the executable's absolute path.
 
-The plugin discovers CNB repositories from your Paseo projects' Git remotes. If a project has multiple CNB repositories, select one in the **CNB** workspace panel. You can also enter a full CNB repository URL there.
+The plugin discovers CNB repositories from your Paseo projects' Git remotes, including `https://cnb.cool`, `https://git.cnb.cool`, and CNB SSH remotes. If a project has multiple CNB repositories, select one in the **CNB** workspace panel. You can also enter a CNB repository HTTPS URL there.
 
 ## Issues, pull requests, and build checks
 
-- Filter the inbox for open or assigned issues, PRs awaiting your review, or PRs you opened. Open an issue to read it or create a Git worktree from a local base branch. In the workspace panel, link an issue to your current workspace or choose an agent model and start work with the issue as context. You can also attach an issue to a conversation by pasting its CNB URL.
-- After pushing your branch, create a PR from the workspace panel. Review files and submit inline comments, approvals, or requests for changes. You can open a review worktree for a PR from the same repository, or review a fork PR in the panel. Open the PR on CNB to merge it.
+- Filter the inbox with segmented tabs for open or assigned issues, PRs awaiting your review, or PRs you opened. Rows show labels, authors, relative update times, comment counts, and PR draft status, with instant current-page filtering and collapsible repository groups.
+- Open an issue directly from a row to read its Markdown body or create a Git worktree from a local base branch. In the workspace panel, link an issue to your current workspace or choose an agent model and start work with the issue as context. You can also attach an issue to a conversation by pasting its CNB URL.
+- After pushing your branch, create a PR from the workspace panel. Inspect PR details with Markdown descriptions and comments, switch changed files with one tap, view color-coded diffs, and submit inline comments, approvals, or requests for changes. Open a review worktree for a same-repository PR, or review a fork PR directly in the panel. Open the PR on CNB to merge it.
 - Turn a failed check, build-stage log, or review comment into a draft. You can preview and edit the draft before adding it to an agent's input.
 
 ## Repository activity and data access

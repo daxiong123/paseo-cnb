@@ -26,6 +26,17 @@ export const preferences = defineSettings({
 const workspaceId = z.string().min(1);
 const workspace = z.object({ workspaceId });
 const entry = z.object({ number, title: z.string(), state: z.string(), url: z.url() });
+export const itemLabel = z.object({
+  name: z.string().min(1).max(100),
+  color: z.string().regex(/^#[0-9a-f]{6}$/i).optional(),
+});
+export const listEntry = entry.extend({
+  author: z.string().min(1).max(200).optional(),
+  updatedAt: z.string().min(1).max(64).optional(),
+  labels: z.array(itemLabel).max(20).optional(),
+  commentCount: z.number().int().nonnegative().optional(),
+  draft: z.boolean().optional(),
+});
 const linked = z.object({ id: workspaceId, title: z.string() });
 export const shareUrl = z.url().refine((value) => /^https:\/\/[\w.-]+(?::\d+)?(?:\/[^\s()[\]?#<>]*)?$/.test(value), {
   message: "请填写团队可访问的 HTTPS 链接，链接中不应包含账号、查询参数或片段",
@@ -79,7 +90,7 @@ export const listItems = defineRpc({
     page: z.number().int().min(1),
     keyword: z.string().trim().max(255),
   }),
-  output: z.object({ items: z.array(entry), more: z.boolean() }),
+  output: z.object({ items: z.array(listEntry), more: z.boolean() }),
 });
 
 export const getItem = defineRpc({
@@ -172,9 +183,9 @@ export const searchIssues = defineRpc({
 
 export const cnbIssues = defineAttachmentSource({
   id: "cnb-issue",
-  title: "CNB Issue",
+  title: "CNB ISSUE",
   icon: "CircleDot",
-  pickerTitle: "添加 CNB Issue",
-  searchPlaceholder: "粘贴完整的 CNB Issue 链接",
+  pickerTitle: "添加 CNB ISSUE",
+  searchPlaceholder: "粘贴完整的 CNB ISSUE 链接",
   search: searchIssues,
 });

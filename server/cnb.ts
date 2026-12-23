@@ -1,7 +1,7 @@
 import { URL } from "node:url";
 import { z } from "zod";
 import { number, slug, type resource } from "../shared/cnb.ts";
-import { entry, pullApi, row } from "./pull-api.ts";
+import { entry, inboxEntry, inboxRow, pullApi, row } from "./pull-api.ts";
 
 type Resource = z.infer<typeof resource>;
 export type Repository = { id: string; path: string; webUrl: string };
@@ -45,12 +45,32 @@ function parseEventJson(raw: string): unknown {
   });
 }
 
+const cnbOrigins = new Set(["https://cnb.cool", "https://git.cnb.cool"]);
+const cnbHosts = new Set(["cnb.cool", "git.cnb.cool"]);
+
 export function repoPath(value: string, gitRemote = false): string {
   const url = URL.parse(value);
-  if (!url || (!gitRemote && (url.username || url.password)) || url.origin !== "https://cnb.cool" || url.search || url.hash) {
+  if (!url || (!gitRemote && (url.username || url.password)) || !cnbOrigins.has(url.origin) || url.search || url.hash) {
     throw new Error("请输入 cnb.cool 仓库的 HTTPS 链接");
   }
   return slug.parse(url.pathname.slice(1).replace(/\/$/, "").replace(/\.git$/, ""));
+}
+
+export function remoteRepoPath(value: string): string | null {
+  const trimmed = value.trim();
+  const url = URL.parse(trimmed);
+  if (url) {
+    if (cnbOrigins.has(url.origin)) return repoPath(trimmed, true);
+    if (url.protocol === "ssh:" && cnbHosts.has(url.hostname) && !url.search && !url.hash) {
+      const candidate = url.pathname.slice(1).replace(/\/$/, "").replace(/\.git$/, "");
+      return slug.safeParse(candidate).success ? candidate : null;
+    }
+    return null;
+  }
+  const scp = /^(?:[^@/\s]+@)?(cnb\.cool|git\.cnb\.cool):([^\s?#]+)$/.exec(trimmed);
+  if (!scp) return null;
+  const candidate = scp[2].replace(/^\//, "").replace(/\/$/, "").replace(/\.git$/, "");
+  return slug.safeParse(candidate).success ? candidate : null;
 }
 
 export function parseIssueUrl(value: string): { path: string; number: string } | null {
@@ -157,7 +177,9 @@ export function cnb(token: string, request = fetch) {
 
   async function readRepo(path: string) {
     const data = await send(`/${slug.parse(path)}`, repo);
-    if (repoPath(data.web_url) !== data.path) throw new Error("CNB 返回的仓库链接与仓库路径不一致");
+    if (URL.parse(data.web_url)?.origin !== "https://cnb.cool" || repoPath(data.web_url) !== data.path) {
+      throw new Error("CNB 返回的仓库链接与仓库路径不一致");
+    }
     return data;
   }
 
@@ -179,8 +201,8 @@ export function cnb(token: string, request = fetch) {
     async list(repo: Repository, resource: Resource, page: number, keyword: string) {
       const query = new URLSearchParams({ page: String(page), page_size: "20" });
       if (resource === "issues" && keyword) query.set("keyword", keyword);
-      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(row));
-      return { items: items.map((item) => entry(repo, resource, item)), more: items.length === 20 };
+      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(inboxRow));
+      return { items: items.map((item) => inboxEntry(repo, resource, item)), more: items.length === 20 };
     },
     async item(repo: Repository, resource: Resource, id: string) {
       const item = await send(`/${repo.path}/-/${resource}/${number.parse(id)}`, detail);

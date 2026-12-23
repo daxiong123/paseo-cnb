@@ -115,7 +115,7 @@ export function ActivityPanel({ host, workspaceId, theme, navigation, projectId,
         </>}
       </SettingsCard>
       {error && <Text accessibilityRole="alert" style={text}>{error}</Text>}
-      {view && activityState?.recent.length === 0 && <Text style={text}>尚无收到的 Issue、PR 或提交动态</Text>}
+      {view && activityState?.recent.length === 0 && <Text style={text}>尚无收到的 ISSUE、PR 或提交动态</Text>}
       {view && activityState?.recent.map((item) => (
         <View key={item.id} style={{ padding: 9, gap: 4, backgroundColor: theme.colors.surface1, borderRadius: 6 }}>
           <Text style={text}>{item.type} {item.target ? `#${item.target.number}` : ""}</Text>
