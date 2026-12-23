@@ -16,7 +16,7 @@
 | 想改的行为 | 先检查的代码 | 维护要点 |
 | --- | --- | --- |
 | Paseo 菜单、面板、附件与轮询 | [客户端入口](index.client.tsx) | 注册设置页、工作区面板、侧栏待办与 Issue 附件。客户端发起轮询，插件卸载时清理定时器。 |
-| 页面状态、正文显示、草稿 | [待办](client/pull-inbox.tsx)、[工作区](client/workspace.tsx)、[评审](client/pull-review.tsx) | React Native 组件通过 TanStack Query 调用 RPC。两个 Issue 详情入口都用 Paseo 的 Markdown 组件；修改正文展示时验证两处及空正文。 |
+| 页面状态、正文显示、草稿 | [待办](client/pull-inbox.tsx)、[工作区](client/workspace.tsx)、[评审](client/pull-review.tsx)、[共享组件](client/pull-ui.tsx)、[列表辅助](client/inbox-helpers.ts) | React Native 组件通过 TanStack Query 调用 RPC。两个 ISSUE 详情入口、PR 正文及 PR 反馈评论都用 Paseo 的 Markdown 组件；修改正文展示时验证两处 ISSUE 入口及空正文。 |
 | 账号、缓存与手动配对 | [设置页](client/settings.tsx)、[账号缓存](client/connection-cache.ts)、[daemon 入口](index.server.ts) | 缓存按 host 隔离。账号变化或连接检查失败时清理该 host 的业务缓存，拒绝访问后隐藏此前查询到的私有内容。 |
 | 跨进程输入和输出 | [Issue 与活动契约](shared/cnb.ts)、[PR 契约](shared/pulls.ts) | 使用 Zod 描述前后端共同依赖的数据形状。改契约时一起检查 RPC 注册、调用方和模拟响应。Issue 编号及上游大整数标识保留原始精度。 |
 | CLI、OpenAPI 与 Git | [CLI 鉴权](server/cli-auth.ts)、[CNB 请求](server/cnb.ts)、[Git 和工作区](server/workspaces.ts) | 让 daemon 完成凭据读取、网络和本地 Git 操作。客户端只接收本次操作所需的数据。 |
@@ -25,7 +25,7 @@
 ## 身份与状态
 
 - **CLI 账号**属于运行 daemon 的系统用户。插件要求支持按主机取凭据的稳定版 cnb-cli 1.24.14 或更高版本，可通过 daemon 的 `CNB_CLI_PATH` 指定绝对路径。适配器在隔离的临时 Git 环境中请求 `cnb.cool` 的凭据，用于 daemon 的 OpenAPI 调用。真实项目的 fetch 和 push 沿用项目的 Git 认证。排查时分别验证 CLI 账号和 Git 访问。
-- **仓库身份**由 CNB 仓库 ID 确定。自动发现从项目根目录枚举 Git remote，再让 Git 解析实际 URL，支持 `insteadOf`。候选来自解析后的 CNB HTTPS 地址，多个 remote 指向同一仓库时按 ID 合并；多个不同仓库需选择。手动配对按 `projectId` 保存在 host 设置中，每次使用前核对当前仓库 ID；恢复 Git 识别会移除该项目的手动记录。
+- **仓库身份**由 CNB 仓库 ID 确定。自动发现从项目根目录枚举 Git remote，再让 Git 解析实际 URL，支持 `insteadOf`。候选支持 `https://cnb.cool`、`https://git.cnb.cool` 以及 `cnb.cool` / `git.cnb.cool` 的 SSH remote，多个 remote 指向同一仓库时按 ID 合并；多个不同仓库需选择。手动配对按 `projectId` 保存在 host 设置中，每次使用前核对当前仓库 ID；恢复 Git 识别会移除该项目的手动记录。
 - **工作区关联**保存在 Paseo 元数据中。Issue 对应 `better-paseo-cnb.issue`，PR 对应 `better-paseo-cnb.pull`，经确认的工作区链接对应 `better-paseo-cnb.share-url`。同一项目可有多个 worktree，读取当前分支及执行分支校验时应使用实际工作区目录。调整元数据结构须覆盖旧记录缺少可选字段的情形。
 - **仓库动态**另存于 daemon 用户目录。状态文件按 daemon、项目与仓库 ID 的组合区分，包含 UTC 小时游标、事件去重信息、最近动态、工作区关联和评论状态。写入使用临时文件再替换。遇到损坏文件时保留现场并报告错误，避免从零补拉而重复发布评论。
 
@@ -82,6 +82,7 @@ npm test
 | [pulls.test.ts](tests/pulls.test.ts) | 临时 Git 传输、PR 创建与复用、失败检查和反馈草稿、行内评审、重复请求和待办归并。 |
 | [activity.test.ts](tests/activity.test.ts) | 合成事件、下载重定向、整数精度、游标重放、跨仓库关联、回链发布和部分失败。 |
 | [client-cache.test.ts](tests/client-cache.test.ts) | 同一 host 切换或退出账号后的缓存清理，以及用户请求 ID 的契约。 |
+| [inbox-helpers.test.ts](tests/inbox-helpers.test.ts) | 颜色透明混色、中文相对时间、路径拆分及待办前端多字段筛选逻辑。 |
 
 首次从当前检出安装，执行 `paseo plugin install "$PWD"`。修改已安装的本地插件后按以下顺序核对实际装载状态。
 

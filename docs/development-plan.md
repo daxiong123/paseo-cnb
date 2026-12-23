@@ -42,12 +42,12 @@ Paseo daemon    确认当前账号、项目、仓库与请求对应的资源
 
 1. 在运行 **daemon 的机器**执行 `cnb login --host cnb.cool`。后端要求能执行 Git 和稳定版 cnb-cli `1.24.14` 或更高版本。若使用 `CNB_CLI_PATH`，值为可执行文件绝对路径。设置页的连接检查验证账号，目标仓库的读取权限在访问该仓库时单独验证。[CLI 适配](../server/cli-auth.ts) · [CNB CLI 文档](https://docs.cnb.cool/zh/develops/cnb-cli.html)
 2. daemon 在临时裸 Git 仓库中配置固定的 `https://cnb.cool/` remote，隔离宿主 `GIT_*` 和 CNB 任务令牌环境后，调用 `cnb git-credential get` 获取主机匹配的凭据。实际项目的 Git 检出与远端读取仍使用它原有的 Git 配置。CNB 请求发往 `https://api.cnb.cool`，有 10 秒超时。仓库动态下载跳转不携带原请求的授权头。[API 实现](../server/cnb.ts)
-3. 用项目根目录的 `git remote get-url --all` 读取各 remote 的有效地址，因而可以识别经 Git `insteadOf` 展开后指向 CNB HTTPS 的地址。路径支持嵌套组织及 `.git` 后缀。调用仓库详情取得 ID、规范路径和网页链接。旧路径返回其他规范路径时，再读一次规范路径并比对 ID。多个别名指向同一 ID 时视为一个仓库。[Git 发现与工作区](../server/workspaces.ts)
+3. 用项目根目录的 `git remote get-url --all` 读取各 remote 的有效地址，因而可以识别经 Git `insteadOf` 展开后指向 `https://cnb.cool`、`https://git.cnb.cool` 或 `cnb.cool` / `git.cnb.cool` SSH 的地址。路径支持嵌套组织及 `.git` 后缀。调用仓库详情取得 ID、规范路径和网页链接。旧路径返回其他规范路径时，再读一次规范路径并比对 ID。多个别名指向同一 ID 时视为一个仓库。[Git 发现与工作区](../server/workspaces.ts)
 4. 唯一候选可直接使用。存在多个不同仓库时由用户在工作区「CNB」面板选择，无候选时可填写仓库链接。手动选择在读取仓库、Issue 与 PR 列表后保存，后续使用前以 ID 校验。若出现路径被其他仓库占用，提示用户重新选择，或点击「恢复从 Git 识别」。创建 worktree、创建 PR 时还会核对实际 Git 来源。
 
 ## 从 Issue 开始工作
 
-侧栏「CNB 待办」按已注册的 Paseo 项目发现仓库，默认列出**全部开放 Issue**，每个仓库每页 20 条。可改为「分配给我的 Issue」「待我评审」「我创建的 PR」。单个项目发现或列表读取失败时显示对应错误，其余仓库仍可浏览。工作区面板支持 Issue 关键词搜索或按编号直达。完整 Issue 链接可粘贴到对话附件入口。PR 标题过滤作用于当前页，精确编号或当前仓库的 PR 链接可以直接打开详情。[待办](../client/pull-inbox.tsx) · [工作区面板](../client/workspace.tsx)
+侧栏「CNB 待办」按已注册的 Paseo 项目发现仓库，默认列出**全部开放 ISSUE**，每个仓库每页 20 条，单次列表响应同时透传作者、更新时间、标签、评论数与 PR 草稿态。可切换为「待我评审」「我创建的 PR」「分配给我的 ISSUE」，并支持当前页前端过滤与仓库分组折叠。单个项目发现或列表读取失败时显示对应错误，其余仓库仍可浏览。工作区面板共享同套条目元数据，支持 ISSUE 关键词搜索或按编号直达。完整 ISSUE 链接可粘贴到对话附件入口。PR 过滤作用于当前页，精确编号或当前仓库的 PR 链接可以直接打开详情。[待办](../client/pull-inbox.tsx) · [工作区面板](../client/workspace.tsx)
 
 | 入口 | 用户操作 | 预期结果 |
 | --- | --- | --- |
