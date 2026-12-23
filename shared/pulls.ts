@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { association, number, requestId, resource, slug } from "./cnb.ts";
+import { association, itemLabel, listEntry, number, requestId, resource, slug } from "./cnb.ts";
 
 export const pullKey = "better-paseo-cnb.pull";
 export const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
@@ -120,6 +120,8 @@ export const requestNpc = defineRpc({
   output: z.object({ id: z.string() }),
 });
 export const inboxKind = z.enum(["issues", "review", "authored", "assigned"]);
+export const inboxLabel = itemLabel;
+export const inboxItem = listEntry.extend({ resource });
 export const pullInbox = defineRpc({
   name: "cnb.inbox",
   input: z.object({ kind: inboxKind, page }),
@@ -130,7 +132,7 @@ export const pullInbox = defineRpc({
     })),
     repositories: z.array(z.object({
       path: slug, projectId: z.string().min(1), workspaceId: z.string().nullable(), error: z.string().nullable(),
-      items: z.array(entry.extend({ resource })), more: z.boolean(),
+      items: z.array(inboxItem), more: z.boolean(),
     })),
   }),
 });

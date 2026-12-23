@@ -1,7 +1,7 @@
 import { URL } from "node:url";
 import { z } from "zod";
 import { number, slug, type resource } from "../shared/cnb.ts";
-import { entry, pullApi, row } from "./pull-api.ts";
+import { entry, inboxEntry, inboxRow, pullApi, row } from "./pull-api.ts";
 
 type Resource = z.infer<typeof resource>;
 export type Repository = { id: string; path: string; webUrl: string };
@@ -179,8 +179,8 @@ export function cnb(token: string, request = fetch) {
     async list(repo: Repository, resource: Resource, page: number, keyword: string) {
       const query = new URLSearchParams({ page: String(page), page_size: "20" });
       if (resource === "issues" && keyword) query.set("keyword", keyword);
-      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(row));
-      return { items: items.map((item) => entry(repo, resource, item)), more: items.length === 20 };
+      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(inboxRow));
+      return { items: items.map((item) => inboxEntry(repo, resource, item)), more: items.length === 20 };
     },
     async item(repo: Repository, resource: Resource, id: string) {
       const item = await send(`/${repo.path}/-/${resource}/${number.parse(id)}`, detail);

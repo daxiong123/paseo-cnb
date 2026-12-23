@@ -5,6 +5,23 @@ import { branchName, buildId, sha, side, type inboxKind } from "../shared/pulls.
 import type { Repository, Send } from "./cnb.ts";
 
 export const row = z.object({ number, title: z.string(), state: z.string(), is_merged: z.boolean().optional() });
+const userSummary = z.object({
+  username: z.string().nullish(),
+  nickname: z.string().nullish(),
+});
+const apiLabel = z.object({
+  name: z.string().nullish(),
+  color: z.string().nullish(),
+});
+export const inboxRow = row.extend({
+  author: userSummary.nullish(),
+  updated_at: z.string().nullish(),
+  last_acted_at: z.string().nullish(),
+  created_at: z.string().nullish(),
+  labels: z.array(apiLabel).nullish(),
+  comment_count: z.number().int().nonnegative().nullish(),
+  is_wip: z.boolean().nullish(),
+});
 const pullRef = z.object({ ref: branchName, sha, repo: z.object({ path: slug }) }).transform((value) => ({
   branch: value.ref.replace(/^refs\/heads\//, ""), sha: value.sha, path: value.repo.path,
 }));
@@ -17,14 +34,19 @@ const pullDetail = row.extend({
   reviewers: z.array(z.object({ user: z.object({ username: z.string() }), review_state: z.string() })).nullish(),
 });
 const check = z.object({ context: z.string(), state: z.string(), description: z.string().nullish() });
-const checks = z.object({ sha, state: z.string(), statuses: z.array(check).nullish() });
+const checks = z.object({
+  sha: sha.or(z.literal("")).nullish(),
+  state: z.string().nullish(),
+  statuses: z.array(check).nullish(),
+});
 const stage = z.object({ id: buildId, name: z.string(), status: z.string() });
 const pipelines = z.object({
   pipelinesStatus: z.record(z.string(), z.object({ id: buildId, stages: z.array(stage).nullish() })).nullish(),
 });
 const stageDetails = stage.extend({ content: z.array(z.string()).nullish(), error: z.string().nullish() });
 const builds = z.object({
-  total: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative().optional(),
+  hasMore: z.boolean().optional(),
   data: z.array(z.object({ sn: buildId, sha, slug, title: z.string().nullish(), event: z.string(), status: z.string() })).nullish(),
 });
 const apiFile = z.object({ filename: z.string().min(1).max(4096), status: z.string(), patch: z.string().nullish() });
@@ -52,6 +74,49 @@ export function entry(repo: Repository, resource: z.infer<typeof resourceSchema>
   return {
     number: item.number, title: item.title, state: item.is_merged ? "merged" : item.state,
     url: `${repo.webUrl}/-/${resource}/${item.number}`,
+  };
+}
+
+function normalizeLabelColor(raw: string | null | undefined): string | undefined {
+  const value = raw?.trim().replace(/^#/, "");
+  if (!value) return undefined;
+  if (/^[0-9a-f]{6}$/i.test(value)) return `#${value.toLowerCase()}`;
+  if (/^[0-9a-f]{3}$/i.test(value)) {
+    return `#${value.split("").map((ch) => ch + ch).join("").toLowerCase()}`;
+  }
+  return undefined;
+}
+
+function normalizeTimestamp(candidates: readonly (string | null | undefined)[]): string | undefined {
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed && trimmed.length <= 64 && Number.isFinite(Date.parse(trimmed))) return trimmed;
+  }
+  return undefined;
+}
+
+export function inboxEntry(repo: Repository, resource: z.infer<typeof resourceSchema>, item: z.infer<typeof inboxRow>) {
+  const author = (item.author?.nickname?.trim() || item.author?.username?.trim() || "").slice(0, 200) || undefined;
+  const updatedAt = normalizeTimestamp([item.updated_at, item.last_acted_at, item.created_at]);
+  const labels = (item.labels ?? [])
+    .map((candidate) => {
+      const name = candidate.name?.trim().slice(0, 100);
+      if (!name) return null;
+      const color = normalizeLabelColor(candidate.color);
+      return color ? { name, color } : { name };
+    })
+    .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
+    .slice(0, 20);
+  const commentCount = typeof item.comment_count === "number" ? item.comment_count : undefined;
+  const draft = resource === "pulls" && typeof item.is_wip === "boolean" ? item.is_wip : undefined;
+  return {
+    ...entry(repo, resource, item),
+    resource,
+    ...(author ? { author } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(commentCount !== undefined ? { commentCount } : {}),
+    ...(draft !== undefined ? { draft } : {}),
   };
 }
 
@@ -119,8 +184,11 @@ export function pullApi(send: Send, token: string) {
     },
     async pullChecks(repo: Repository, id: string, head: string) {
       const result = await send(`${pullPath(repo, id)}/commit-statuses`, checks);
-      if (result.sha !== head) throw new Error("检查对应的提交已变化，请刷新 PR");
-      return { state: result.state, checks: (result.statuses ?? []).map((item) => ({
+      const statuses = result.statuses ?? [];
+      const reportedSha = result.sha || "";
+      if (!reportedSha && statuses.length > 0) throw new Error("CNB 响应字段不符合接口契约：sha");
+      if (reportedSha && reportedSha !== head) throw new Error("检查对应的提交已变化，请刷新 PR");
+      return { state: result.state ?? "", checks: statuses.map((item) => ({
         name: item.context, description: item.description ?? "", state: item.state,
       })) };
     },
@@ -130,9 +198,14 @@ export function pullApi(send: Send, token: string) {
       if (items.some((item) => item.sha !== head || item.slug !== repo.path)) {
         throw new Error("CNB 返回的构建与请求的仓库或提交不一致");
       }
+      const moreBuilds = typeof result.hasMore === "boolean"
+        ? result.hasMore
+        : typeof result.total === "number"
+          ? result.total > items.length
+          : items.length === 20;
       return {
         builds: items.map((item) => ({ id: item.sn, title: item.title || item.sn, state: item.status, event: item.event })),
-        moreBuilds: result.total > items.length,
+        moreBuilds,
       };
     },
     async buildStages(repo: Repository, build: string) {
@@ -222,13 +295,15 @@ export function pullApi(send: Send, token: string) {
       if (kind === "assigned") query.set("assignees", username);
       if (kind === "authored") query.set("authors", username);
       if (kind === "review") query.set("reviewers", username);
-      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(row));
+      const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(inboxRow));
       const pending = kind !== "review" ? items : (await Promise.all(items.map(async (item) => {
         const detail = await readPull(repo, item.number);
         return detail.reviewers?.some(({ user, review_state: state }) =>
-          user.username === username && ["pending", "commented", "dismissed"].includes(state)) ? item : null;
+          user.username === username && ["pending", "commented", "dismissed"].includes(state))
+          ? { ...item, is_wip: item.is_wip ?? detail.is_wip }
+          : null;
       }))).filter((item) => item !== null);
-      return { items: pending.map((item) => ({ ...entry(repo, resource, item), resource })), more: items.length === pageSize };
+      return { items: pending.map((item) => inboxEntry(repo, resource, item)), more: items.length === pageSize };
     },
   };
 }

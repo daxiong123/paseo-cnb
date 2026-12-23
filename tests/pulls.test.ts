@@ -46,6 +46,37 @@ test("repeating an approval is a new review, retrying its request is not", async
   assert.deepEqual(posted.map(({ state }) => state), ["approve", "request_changes", "approve"]);
 });
 
+test("pullChecks and failureBuilds accept CNB empty commit-statuses and hasMore build log responses", async () => {
+  const head = "a".repeat(40);
+  let statusPayload: unknown = { sha: "", state: "", statuses: [] };
+  let buildPayload: unknown = { hasMore: false, data: [], timestamp: 1766456438 };
+  const client = cnb("fixture", async (value) => {
+    const url = new URL(String(value));
+    if (url.pathname.endsWith("/commit-statuses")) return Response.json(statusPayload);
+    if (url.pathname.endsWith("/build/logs")) return Response.json(buildPayload);
+    return Response.json({ message: "unexpected" }, { status: 500 });
+  });
+
+  assert.deepEqual(await client.pullChecks(repo, "76", head), { state: "", checks: [] });
+  assert.deepEqual(await client.failureBuilds(repo, head), { builds: [], moreBuilds: false });
+
+  buildPayload = {
+    hasMore: true,
+    timestamp: 1766456438,
+    data: [{ sn: "cnb-999", sha: head, slug: repo.path, title: "CI", status: "error", event: "pull_request" }],
+  };
+  assert.deepEqual(await client.failureBuilds(repo, head), {
+    builds: [{ id: "cnb-999", title: "CI", state: "error", event: "pull_request" }],
+    moreBuilds: true,
+  });
+
+  statusPayload = { sha: "", state: "failure", statuses: [{ context: "ci", state: "failure" }] };
+  await assert.rejects(client.pullChecks(repo, "76", head), /sha/);
+
+  statusPayload = { sha: "b".repeat(40), state: "success", statuses: [] };
+  await assert.rejects(client.pullChecks(repo, "76", head), /已变化/);
+});
+
 test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox", async () => {
   const directory = mkdtempSync(join(tmpdir(), "better-paseo-cnb-pull-"));
   try {
@@ -99,12 +130,31 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     let reviewWorkspace: Workspace | null = null;
     let baseUpdates = 0;
     const token = "fake-cnb-token";
-    const author = { username: "mel" };
-    const issue = { number: "42", title: "修复登录", state: "open", body: "" };
+    const author = { username: "mel", nickname: "Mel Lin" };
+    const issue = {
+      number: "42",
+      title: "修复登录",
+      state: "open",
+      body: "",
+      author,
+      updated_at: "2026-12-23T01:00:00Z",
+      labels: [
+        { name: "bug", color: "dc2626" },
+        { name: "P1", color: "#f90" },
+        { name: "invalid-color", color: "not-a-hex" },
+        { name: "   ", color: "#123456" },
+      ],
+      comment_count: 3,
+      is_wip: true,
+    };
 
     function revision() {
       return {
         number: "71", title: "修复登录", body: "See issue #42", state: "open", blocked_on: "", is_wip: false, mergeable_state: "mergeable",
+        author: { username: "mel" },
+        last_acted_at: "2026-12-23T01:15:00Z",
+        labels: [{ name: "ready", color: "#16A34A" }],
+        comment_count: 2,
         head: { repo: { path: repo.path }, ref: `refs/heads/${branch}`, sha: head },
         base: { repo: { path: repo.path }, ref: "refs/heads/main", sha: base },
         reviewers: [{ user: author, review_state: "pending" }],
@@ -137,7 +187,10 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
         assert.equal(url.searchParams.get("state"), "open");
         if (url.searchParams.get("assignees") === author.username) return Response.json([issue]);
         assert.equal(url.searchParams.has("assignees"), false);
-        return Response.json([issue, { ...issue, number: "43", title: "未分配的 Issue" }]);
+        return Response.json([
+          issue,
+          { number: "43", title: "未分配的 Issue", state: "open", updated_at: "not-a-date" },
+        ]);
       }
       if (path === "pulls" && method === "GET") {
         const filter = url.searchParams.get("reviewers") ?? url.searchParams.get("authors");
@@ -353,6 +406,11 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     const inbox = await rpc(pullInbox, { kind: "review", page: 1 });
     assert.equal(inbox.repositories.length, 2);
     assert.equal(inbox.repositories[0].items[0].number, "71");
+    assert.equal(inbox.repositories[0].items[0].author, "mel");
+    assert.equal(inbox.repositories[0].items[0].updatedAt, "2026-12-23T01:15:00Z");
+    assert.deepEqual(inbox.repositories[0].items[0].labels, [{ name: "ready", color: "#16a34a" }]);
+    assert.equal(inbox.repositories[0].items[0].commentCount, 2);
+    assert.equal(inbox.repositories[0].items[0].draft, false);
     assert.equal(inbox.repositories[1].path, second.path);
     assert.equal(inbox.repositories[1].projectId, auto.projectId);
     assert.equal(inbox.repositories[1].workspaceId, auto.id);
@@ -362,6 +420,18 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     assert.equal((await rpc(pullInbox, { kind: "assigned", page: 1 })).repositories[0].items[0].resource, "issues");
     const openIssues = await rpc(pullInbox, { kind: "issues", page: 1 });
     assert.deepEqual(openIssues.repositories[0].items.map(({ number }) => number), ["42", "43"]);
+    assert.equal(openIssues.repositories[0].items[0].author, "Mel Lin");
+    assert.equal(openIssues.repositories[0].items[0].updatedAt, "2026-12-23T01:00:00Z");
+    assert.deepEqual(openIssues.repositories[0].items[0].labels, [
+      { name: "bug", color: "#dc2626" },
+      { name: "P1", color: "#ff9900" },
+      { name: "invalid-color" },
+    ]);
+    assert.equal(openIssues.repositories[0].items[0].commentCount, 3);
+    assert.equal(openIssues.repositories[0].items[0].draft, undefined);
+    assert.equal(openIssues.repositories[0].items[1].author, undefined);
+    assert.equal(openIssues.repositories[0].items[1].updatedAt, undefined);
+    assert.equal(openIssues.repositories[0].items[1].labels, undefined);
     assert.equal(openIssues.repositories.length, 2);
 
     assert.equal(handlers.has("cnb.merge-pull"), false);
