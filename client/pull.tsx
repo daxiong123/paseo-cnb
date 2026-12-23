@@ -617,10 +617,17 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
                 </View>
               )}
 
-              {item.body ? (
-                <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>
-                  {item.body}
-                </Text>
+              {item.body.trim() ? (
+                <View style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}>
+                  <Markdown>{item.body}</Markdown>
+                </View>
               ) : null}
 
               {item.npc.length > 0 && (
