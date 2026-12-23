@@ -720,7 +720,7 @@ function DraftPreview({ draft, theme, onDone }: { draft: Draft; theme: Theme; on
                 { label: "选择 Agent", value: "" },
                 ...draft.agents.map((agent) => ({
                   value: agent.id,
-                  label: agent.preferred ? `${agent.title} · 原 Issue Agent` : agent.title,
+                  label: agent.preferred ? `${agent.title} · 原 ISSUE Agent` : agent.title,
                 })),
               ]}
             />

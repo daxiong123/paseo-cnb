@@ -165,7 +165,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(changeShareUrl, async ({ workspaceId, url, repositoryId }, context) => {
     const { workspace, repo } = await target(workspaceId, context);
     requireRepository(repo.id, repositoryId);
-    if (url && issueMetadata(workspace)?.repositoryId !== repo.id) throw new Error("为当前仓库关联一个 Issue 后才能保存回链地址");
+    if (url && issueMetadata(workspace)?.repositoryId !== repo.id) throw new Error("为当前仓库关联一个 ISSUE 后才能保存回链地址");
     await context.paseo.workspaces.ref(workspaceId).setMetadata({ [shareKey]: url });
     console.info("cnb.workspace.share-url", { workspaceId, action: url ? "saved" : "deleted" });
     return { url };
@@ -251,7 +251,7 @@ export default function contribute(server: PluginServerContext) {
     if (existing) return { workspace: linkedWorkspace(existing) };
     if (project?.projectKind !== "git") throw new Error("创建工作区需要此项目的本地 Git 检出");
     const issue = await client.item(repo, "issues", input.number);
-    if (issue.state !== "open") throw new Error("Issue 已关闭，请刷新待办");
+    if (issue.state !== "open") throw new Error("ISSUE 已关闭，请刷新待办");
     return startIssue(context.paseo, project, null, repo, issue, input.base, null, client.repo, input.requestId);
   }));
 
@@ -263,7 +263,7 @@ export default function contribute(server: PluginServerContext) {
         const workspace = await getWorkspace(paseo, input.workspaceId);
         const current = issueMetadata(workspace);
         if (current?.repositoryId !== input.repositoryId || current.number !== input.number) {
-          throw new Error("当前工作区与该 Issue 的关联已变化，请刷新后重试");
+          throw new Error("当前工作区与该 ISSUE 的关联已变化，请刷新后重试");
         }
         await paseo.workspaces.ref(workspace.id).setMetadata({ [issueKey]: null, [shareKey]: null });
         console.info("cnb.issue.unlinked", { workspaceId: workspace.id, repo: current.path, number: input.number });
@@ -279,8 +279,8 @@ export default function contribute(server: PluginServerContext) {
       if (input.action === "start") {
         return startIssue(paseo, workspace, existing, repo, issue, input.base, input.provider, client.repo, input.requestId);
       }
-      if (existing && existing.id !== workspace.id) throw new Error("此 Issue 已关联另一个工作区");
-      if (current && !existing) throw new Error("当前工作区已关联其他 Issue，请先解除关联");
+      if (existing && existing.id !== workspace.id) throw new Error("此 ISSUE 已关联另一个工作区");
+      if (current && !existing) throw new Error("当前工作区已关联其他 ISSUE，请先解除关联");
       if (!current) {
         await paseo.workspaces.ref(workspace.id).setMetadata({
           [issueKey]: { repositoryId: repo.id, path: repo.path, number: issue.number },

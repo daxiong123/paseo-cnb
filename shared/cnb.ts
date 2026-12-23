@@ -183,9 +183,9 @@ export const searchIssues = defineRpc({
 
 export const cnbIssues = defineAttachmentSource({
   id: "cnb-issue",
-  title: "CNB Issue",
+  title: "CNB ISSUE",
   icon: "CircleDot",
-  pickerTitle: "添加 CNB Issue",
-  searchPlaceholder: "粘贴完整的 CNB Issue 链接",
+  pickerTitle: "添加 CNB ISSUE",
+  searchPlaceholder: "粘贴完整的 CNB ISSUE 链接",
   search: searchIssues,
 });

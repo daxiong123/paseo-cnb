@@ -124,7 +124,7 @@ test("uses Git's resolved remotes and creates a distinct Issue worktree after un
     assert.deepEqual(await startIssue(paseo, project, created, repository, issue, "main", null, load, "concurrent-intent-2"), result);
     const first = [...receipts.values()][0];
     first.metadata = { "better-paseo-cnb.issue": { ...ref, number: "43" } };
-    await assert.rejects(startIssue(paseo, project, null, repository, issue, "main", null, load, requestId), /Issue 关联已变化/);
+    await assert.rejects(startIssue(paseo, project, null, repository, issue, "main", null, load, requestId), /ISSUE 关联已变化/);
     const next = await startIssue(paseo, project, null, repository, issue, "main", null, load, "new-intent-after-unlink");
     assert.notEqual(next.workspace.id, result.workspace.id);
     assert.equal(receipts.size, 2);

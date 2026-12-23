@@ -18,7 +18,7 @@ type Panel = PluginWorkspacePanelProps;
 type Resource = "issues" | "pulls";
 
 const resourceTabs = [
-  { value: "issues", label: "Issue" },
+  { value: "issues", label: "ISSUE" },
   { value: "pulls", label: "PR" },
 ] as const;
 
@@ -58,7 +58,7 @@ export function CnbWorkspacePanel(props: Panel) {
       if (address === null) {
         delete projects[projectId];
       } else {
-        if (repo && context.data?.issue) throw new Error("请先解除当前工作区的 Issue 关联");
+        if (repo && context.data?.issue) throw new Error("请先解除当前工作区的 ISSUE 关联");
         projects[projectId] = await inspect({ workspaceId, url: address });
       }
       const saved = await settings.save({ ...settings.values, projects }, settings.revision);
@@ -327,7 +327,7 @@ function RepositoryPanel({ repositoryContext: context, repository, repositoryId,
         {context.issue && !staleIssue && (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`打开当前工作区关联的 Issue #${context.issue.number}`}
+            accessibilityLabel={`打开当前工作区关联的 ISSUE #${context.issue.number}`}
             onPress={() => { changeTab("issues"); setSelected(context.issue?.number ?? null); }}
             style={({ pressed }) => ({
               flexDirection: "row",
@@ -343,7 +343,7 @@ function RepositoryPanel({ repositoryContext: context, repository, repositoryId,
           >
             <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
             <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
-              当前 Issue #{context.issue.number}
+              当前 ISSUE #{context.issue.number}
             </Text>
           </Pressable>
         )}
@@ -372,8 +372,8 @@ function RepositoryPanel({ repositoryContext: context, repository, repositoryId,
               <TextInput
                 style={{ flex: 1, color: colors.foreground, fontSize: 12.5, paddingVertical: 0 }}
                 placeholderTextColor={colors.foregroundMuted}
-                accessibilityLabel={resource === "issues" ? "搜索 Issue" : "过滤 PR"}
-                placeholder={resource === "issues" ? "Issue 编号或关键词…" : "PR 编号、链接或当前页标题…"}
+                accessibilityLabel={resource === "issues" ? "搜索 ISSUE" : "过滤 PR"}
+                placeholder={resource === "issues" ? "ISSUE 编号或关键词…" : "PR 编号、链接或当前页标题…"}
                 value={search}
                 onChangeText={(next) => {
                   setSearch(next);
@@ -490,11 +490,11 @@ function RepositoryPanel({ repositoryContext: context, repository, repositoryId,
             borderBottomColor: colors.border,
           }}>
             <ActionButton theme={theme} icon="ChevronLeft" label="返回列表" onPress={() => setSelected(null)} />
-            <StatusPill theme={theme} label={`${resource === "pulls" ? "PR" : "Issue"} #${selected}`} tone="muted" />
+            <StatusPill theme={theme} label={`${resource === "pulls" ? "PR" : "ISSUE"} #${selected}`} tone="muted" />
           </View>
 
           {detail.isFetching && resource === "issues" && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在加载 Issue 详情…</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在加载 ISSUE 详情…</Text>
           )}
           <PullError
             theme={theme}
@@ -551,7 +551,7 @@ function ItemDetail({ item, repositoryContext: context, repositoryId, host, work
       const input = { workspaceId, number: item.number, repositoryId };
       if (kind === "start") return run({ ...input, action: kind, base, provider, requestId });
       if (kind === "link") return run({ ...input, action: kind });
-      if (!context.issue) throw new Error("当前工作区的 Issue 关联已更新，请刷新后重试");
+      if (!context.issue) throw new Error("当前工作区的 ISSUE 关联已更新，请刷新后重试");
       return run({ ...input, action: kind, repositoryId: context.issue.repositoryId });
     },
     onSuccess: () => setRequestId(newRequestId()),
@@ -652,7 +652,7 @@ function ItemDetail({ item, repositoryContext: context, repositoryId, host, work
                 theme={theme}
                 variant="primary"
                 icon="Play"
-                label="从 Issue 开工"
+                label="从 ISSUE 开工"
                 disabled={!context.branches.length || action.isPending}
                 onPress={() => setPreparing(true)}
               />

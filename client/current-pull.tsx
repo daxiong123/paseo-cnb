@@ -184,7 +184,7 @@ function CreateForm({ theme, workspaceId, repository, branch, context, issue, on
   const create = useRpc(createPull);
   const [base, setBase] = useState(context.branches.find((name) => name !== branch && ["main", "master"].includes(name)) ?? "");
   const [title, setTitle] = useState((issue?.title || branch).slice(0, 255));
-  const [body, setBody] = useState(issue ? `关联 Issue ${issue.url}\n\n` : "");
+  const [body, setBody] = useState(issue ? `关联 ISSUE ${issue.url}\n\n` : "");
   const mutation = useMutation({
     mutationFn: () => create({ workspaceId, repository, branch, base: base.trim(), title, body }),
     onSuccess: (pr) => onCreated(pr.number),

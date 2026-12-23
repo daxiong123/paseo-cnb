@@ -19,10 +19,10 @@ type SelectedIssue = RpcInput<typeof inboxIssue>;
 type Selected = (SelectedIssue & { resource: "issues" }) | (RpcInput<typeof pullOverview> & { resource: "pulls" });
 
 const filters = [
-  { value: "issues", label: "全部开放 Issue", short: "全部 Issue" },
+  { value: "issues", label: "全部开放 ISSUE", short: "全部 ISSUE" },
   { value: "review", label: "待我评审", short: "待评审" },
   { value: "authored", label: "我创建的 PR", short: "我的 PR" },
-  { value: "assigned", label: "分配给我的 Issue", short: "分配给我" },
+  { value: "assigned", label: "分配给我的 ISSUE", short: "分配给我" },
 ] as const;
 
 export function CnbInboxEntry({ currentScreen, openScreen }: PluginSidebarItemProps) {
@@ -63,8 +63,8 @@ function Inbox(props: PluginScreenProps) {
   const inbox = query.isSuccess && !changedAccount ? query.data : undefined;
   const compact = layout.compact;
   const colors = theme.colors;
-  const empty = kind === "issues" ? "本页没有开放 Issue。"
-    : kind === "assigned" ? "本页没有分配给你的开放 Issue。" : "本页无待办。";
+  const empty = kind === "issues" ? "本页没有开放 ISSUE。"
+    : kind === "assigned" ? "本页没有分配给你的开放 ISSUE。" : "本页无待办。";
 
   const visibleRepositories = inbox?.repositories.map((repo) => ({
     ...repo,
@@ -677,7 +677,7 @@ function InboxIssue({ host, theme, selection, navigation }: PluginScreenProps & 
   return (
     <View style={{ gap: 12 }}>
       {query.isFetching && !issue && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在加载 Issue…</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在加载 ISSUE…</Text>
       )}
       <PullError theme={theme} error={query.error?.message} retry={() => { void query.refetch(); }} />
       <PullError theme={theme} error={error} />
@@ -763,7 +763,7 @@ function InboxIssue({ host, theme, selection, navigation }: PluginScreenProps & 
                       theme={theme}
                       variant="primary"
                       icon="FolderPlus"
-                      label={launch.isPending ? "创建中" : "从此 Issue 新建工作区"}
+                      label={launch.isPending ? "创建中" : "从此 ISSUE 新建工作区"}
                       disabled={query.isFetching || launch.isPending || !issue.branches.includes(base)}
                       onPress={() => launch.mutate()}
                     />

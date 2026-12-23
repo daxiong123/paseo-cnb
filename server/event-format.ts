@@ -77,7 +77,7 @@ export async function readActivity(event: Event, client: Pick<ReturnType<typeof 
   if (event.type === "IssueEvent" || event.type === "IssueCommentEvent") {
     const { issue, comment } = issueEvent.parse(payload);
     if (comment && backlink.test(comment.body)) return null;
-    if (event.type === "IssueCommentEvent" && !comment) throw new Error("CNB Issue 评论动态缺少评论正文");
+    if (event.type === "IssueCommentEvent" && !comment) throw new Error("CNB ISSUE 评论动态缺少评论正文");
     const body = issue.body ?? (event.type === "IssueEvent" ? (await client.item(repo, "issues", issue.number)).body : "");
     const target: Target = { resource: "issues", number: issue.number };
     return { target, refs: [{ path, number: issue.number }, ...collectRefs(path, [issue.title, body, comment?.body ?? ""])] };
