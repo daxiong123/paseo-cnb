@@ -128,7 +128,7 @@ export function ConnectionSettings({ theme, host }: PluginSurfaceProps) {
               value={links.values.chatLinks} disabled={links.saving}
               onValueChange={(chatLinks) => void links.save({ ...links.values, chatLinks }, links.revision)} />
             {Platform.OS === "web" ? (
-              <SettingsSwitch label="单击聊天链接打开 CNB 插件" hint="单击聊天正文中的 CNB PR 或 ISSUE 链接查看详情。点悬浮卡片上的 ↗ 仍可打开网页。"
+              <SettingsSwitch label="单击聊天链接打开 CNB 插件" hint="在聊天正文中单击 CNB PR 或 ISSUE 链接查看详情。GenUI 卡片支持显示完整网址的链接。点悬浮卡片上的 ↗ 仍可打开网页。"
                 value={links.values.directChatLinks} disabled={links.saving}
                 onValueChange={(directChatLinks) => void links.save({ ...links.values, directChatLinks }, links.revision)} />
             ) : null}
