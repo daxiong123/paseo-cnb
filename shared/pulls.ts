@@ -18,7 +18,11 @@ export const pull = entry.extend({
   draft: z.boolean(),
 });
 const workspace = z.object({ workspaceId: z.string().min(1) });
-const target = workspace.extend({ number, repository: slug });
+// Legacy clients omit the identity fields. New detail views pin every follow-up
+// operation to the same account and repository, including after a reconnect.
+const target = workspace.extend({
+  number, repository: slug, repositoryId: z.string().min(1).optional(), username: z.string().min(1).optional(),
+});
 const snapshot = target.extend({ head: sha, base: sha });
 const page = z.number().int().min(1);
 const feedback = z.object({
@@ -29,7 +33,9 @@ const feedback = z.object({
 const filePath = z.string().min(1).max(4096);
 export const file = z.object({ path: filePath, status: z.string(), patch: z.string(), truncated: z.boolean() });
 const check = z.object({ name: z.string(), description: z.string(), state: z.string() });
+const checkGroup = z.object({ state: z.string(), checks: z.array(check) });
 const build = z.object({ id: buildId, title: z.string(), state: z.string(), event: z.string() });
+const buildPage = z.object({ builds: z.array(build), moreBuilds: z.boolean() });
 const stage = z.object({ id: buildId, pipeline: buildId, name: z.string(), state: z.string() });
 const draft = z.object({
   text: z.string(),
@@ -61,10 +67,18 @@ export const pullOverview = defineRpc({
 export const pullChecks = defineRpc({
   name: "cnb.pull-checks",
   input: snapshot,
-  output: z.object({
-    state: z.string(), checks: z.array(check), builds: z.array(build), moreBuilds: z.boolean(),
+  output: checkGroup.extend({
+    checkError: z.string().nullable(),
+    merge: checkGroup.extend({ sha, currentBase: z.boolean() }).nullable(),
+    mergeError: z.string().nullable(),
+    ...buildPage.shape,
     buildError: z.string().nullable(),
   }),
+});
+export const pullBuilds = defineRpc({
+  name: "cnb.pull-builds",
+  input: snapshot.extend({ page, username: z.string().min(1) }),
+  output: buildPage,
 });
 export const pullStages = defineRpc({
   name: "cnb.pull-stages",
@@ -89,7 +103,7 @@ export const pullFile = defineRpc({
 export const pullDraft = defineRpc({
   name: "cnb.pull-draft",
   input: z.discriminatedUnion("kind", [
-    snapshot.extend({ kind: z.literal("check"), index: z.number().int().nonnegative(), name: z.string() }),
+    snapshot.extend({ kind: z.literal("check"), checkSha: sha.optional(), index: z.number().int().nonnegative(), name: z.string() }),
     snapshot.extend({ kind: z.literal("stage"), build: buildId, pipeline: buildId, stage: buildId }),
     snapshot.extend({ kind: z.literal("feedback"), page, id: z.string().min(1).max(250) }),
   ]),
@@ -119,9 +133,32 @@ export const requestNpc = defineRpc({
   input: snapshot,
   output: z.object({ id: z.string() }),
 });
-export const inboxKind = z.enum(["issues", "review", "authored", "assigned"]);
+export const inboxKind = z.enum(["all", "issues", "pulls", "review", "authored", "assigned"]);
 export const inboxLabel = itemLabel;
 export const inboxItem = listEntry.extend({ resource });
+export const inboxPageSize = 20;
+export const inboxCount = defineRpc({
+  name: "cnb.inbox-count",
+  input: z.object({ username: z.string().min(1) }).strict(),
+  output: z.object({
+    // A verified subtotal when any project could not be counted.
+    total: z.number().int().nonnegative(),
+    failures: z.array(z.object({ title: z.string(), error: z.string() })),
+  }),
+});
+const inboxPage = z.object({
+  items: z.array(inboxItem), more: z.boolean(),
+  // Fingerprint the upstream rows before filtering out completed reviews.
+  pageKey: z.string().optional(),
+});
+export const pullInboxPage = defineRpc({
+  name: "cnb.inbox-page",
+  input: z.object({
+    projectId: z.string().min(1), repository: slug, repositoryId: z.string().min(1),
+    username: z.string().min(1), kind: inboxKind, page,
+  }),
+  output: inboxPage,
+});
 export const pullInbox = defineRpc({
   name: "cnb.inbox",
   input: z.object({ kind: inboxKind, page }),
@@ -130,9 +167,8 @@ export const pullInbox = defineRpc({
     discoveryIssues: z.array(z.object({
       projectId: z.string(), title: z.string(), workspaceId: z.string().nullable(), error: z.string(),
     })),
-    repositories: z.array(z.object({
-      path: slug, projectId: z.string().min(1), workspaceId: z.string().nullable(), error: z.string().nullable(),
-      items: z.array(inboxItem), more: z.boolean(),
+    repositories: z.array(inboxPage.extend({
+      id: z.string().min(1), path: slug, projectId: z.string().min(1), workspaceId: z.string().nullable(), error: z.string().nullable(),
     })),
   }),
 });

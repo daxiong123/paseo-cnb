@@ -1,10 +1,15 @@
 import { URL } from "node:url";
 import { z } from "zod";
 import { number, slug, type resource } from "../shared/cnb.ts";
-import { entry, inboxEntry, inboxRow, pullApi, row } from "./pull-api.ts";
+import { parseCnbLink } from "../shared/links.ts";
+import { inboxEntry, inboxRow, pullApi } from "./pull-api.ts";
 
 type Resource = z.infer<typeof resource>;
-export type Repository = { id: string; path: string; webUrl: string };
+export type Repository = {
+  id: string; path: string; webUrl: string;
+  // Only requested during inbox counting. Stored pairings never supply these values.
+  openCounts?: { issues?: number; pulls?: number };
+};
 
 export async function resolveManualRepository(saved: Repository, load: (path: string) => Promise<Repository>) {
   const current = await load(saved.path);
@@ -15,11 +20,26 @@ export async function resolveManualRepository(saved: Repository, load: (path: st
   return current;
 }
 
+// Older clients do not send a username for existing read RPCs. Paginated clients
+// pin all pages to the account verified by the host, even if both accounts have access.
+export async function requirePageAccount(client: Pick<ReturnType<typeof cnb>, "account">, expected: string | undefined) {
+  if (expected !== undefined && (await client.account()).username !== expected) {
+    console.warn("cnb.page.account-changed");
+    throw new Error("CNB 账号已变化，请重新读取列表");
+  }
+}
+
 const account = z.object({ username: z.string().min(1) });
 const repo = z.object({ id: z.string().min(1), path: slug, web_url: z.url() });
-const detail = row.extend({ body: z.string().nullish() });
+const openCount = z.number().int().nonnegative().optional();
+const countedRepo = repo.extend({ open_issue_count: openCount, open_pull_request_count: openCount });
+const detail = inboxRow.extend({ body: z.string().nullish() });
 const errorResponse = z.object({ message: z.string().optional(), error: z.string().optional() });
-const comment = z.object({ id: z.string(), body: z.string(), author: account });
+const comment = z.object({
+  id: z.string().min(1).max(200), body: z.string(),
+  author: z.object({ username: z.string().min(1), nickname: z.string().nullish() }),
+  created_at: z.string().min(1).max(64).nullish(),
+});
 
 export class CnbHttpError extends Error {
   readonly status: number;
@@ -74,16 +94,17 @@ export function remoteRepoPath(value: string): string | null {
 }
 
 export function parseIssueUrl(value: string): { path: string; number: string } | null {
-  const url = URL.parse(value);
-  if (!url || url.origin !== "https://cnb.cool" || url.username || url.password) return null;
-  const match = /^\/(.+)\/-\/issues\/([1-9]\d{0,19})\/?$/.exec(url.pathname);
-  if (!match || !slug.safeParse(match[1]).success) return null;
-  return { path: match[1], number: match[2] };
+  const link = parseCnbLink(value);
+  return link?.resource === "issues" ? { path: link.repository, number: link.number } : null;
+}
+
+export function issueExcerpt(issue: {title: string; url: string; body: string}) {
+  const body = Array.from(issue.body).slice(0, 6000).join("");
+  return { title: issue.title, url: issue.url, body, truncated: body.length < issue.body.length };
 }
 
 export function issueText(issue: {title: string; url: string; body: string}): string {
-  const body = Array.from(issue.body).slice(0, 6000).join("");
-  return JSON.stringify({ title: issue.title, url: issue.url, body, truncated: body.length < issue.body.length });
+  return JSON.stringify(issueExcerpt(issue));
 }
 
 export function cnb(token: string, request = fetch) {
@@ -175,31 +196,42 @@ export function cnb(token: string, request = fetch) {
     }
   };
 
-  async function readRepo(path: string) {
-    const data = await send(`/${slug.parse(path)}`, repo);
+  async function readRepo(path: string, counts: boolean) {
+    const data = await send<z.infer<typeof countedRepo>>(`/${slug.parse(path)}`, counts ? countedRepo : repo);
     if (URL.parse(data.web_url)?.origin !== "https://cnb.cool" || repoPath(data.web_url) !== data.path) {
       throw new Error("CNB 返回的仓库链接与仓库路径不一致");
     }
     return data;
   }
 
+  async function repository(path: string, counts: boolean): Promise<Repository> {
+    let data = await readRepo(path, counts);
+    if (data.path !== path) {
+      const canonical = await readRepo(data.path, counts);
+      if (canonical.id !== data.id || canonical.path !== data.path) {
+        console.warn("cnb.repository.alias-mismatch", { requested: path, canonical: data.path, returned: canonical.path });
+        throw new Error(`CNB 无法确认两个路径指向同一仓库（${path} → ${data.path}）`);
+      }
+      console.info("cnb.repository.alias-resolved", { requested: path, canonical: data.path });
+      data = canonical;
+    }
+    return {
+      id: data.id, path: data.path, webUrl: `https://cnb.cool/${data.path}`,
+      ...(counts ? { openCounts: { issues: data.open_issue_count, pulls: data.open_pull_request_count } } : {}),
+    };
+  }
+
   return {
     ...pullApi(send, token),
     account: () => send("/user", account),
-    async repo(path: string): Promise<Repository> {
-      const data = await readRepo(path);
-      if (data.path !== path) {
-        const canonical = await readRepo(data.path);
-        if (canonical.id !== data.id || canonical.path !== data.path) {
-          console.warn("cnb.repository.alias-mismatch", { requested: path, canonical: data.path, returned: canonical.path });
-          throw new Error(`CNB 无法确认两个路径指向同一仓库（${path} → ${data.path}）`);
-        }
-        console.info("cnb.repository.alias-resolved", { requested: path, canonical: data.path });
-      }
-      return { id: data.id, path: data.path, webUrl: `https://cnb.cool/${data.path}` };
-    },
-    async list(repo: Repository, resource: Resource, page: number, keyword: string) {
+    repo: (path: string) => repository(path, false),
+    repoWithCounts: (path: string) => repository(path, true),
+    async list(repo: Repository, resource: Resource, page: number, keyword: string, options?: { recentOpen: boolean }) {
       const query = new URLSearchParams({ page: String(page), page_size: "20" });
+      if (options?.recentOpen) {
+        query.set("state", "open");
+        query.set("order_by", "-updated_at");
+      }
       if (resource === "issues" && keyword) query.set("keyword", keyword);
       const items = await send(`/${repo.path}/-/${resource}?${query}`, z.array(inboxRow));
       return { items: items.map((item) => inboxEntry(repo, resource, item)), more: items.length === 20 };
@@ -207,7 +239,7 @@ export function cnb(token: string, request = fetch) {
     async item(repo: Repository, resource: Resource, id: string) {
       const item = await send(`/${repo.path}/-/${resource}/${number.parse(id)}`, detail);
       if (item.number !== id) throw new Error("CNB 返回了不同编号的资源");
-      return { ...entry(repo, resource, item), body: item.body ?? "" };
+      return { ...inboxEntry(repo, resource, item), body: item.body ?? "" };
     },
     events(repo: Repository, bucket: string) {
       if (!/^\d{4}-\d{2}-\d{2}-\d{1,2}$/.test(bucket)) throw new Error("CNB 动态时间区间无效");

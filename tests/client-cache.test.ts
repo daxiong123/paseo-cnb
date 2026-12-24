@@ -7,7 +7,8 @@ import { newRequestId, requestId } from "../shared/cnb.ts";
 test("CLI account changes and failed checks discard only this host's CNB data", async () => {
   const cache = new QueryClient();
   const key = ["cnb", "host", "connection"];
-  const queries = [["inbox", "issues", 1], ["inbox-issue", "project"], ["workspace", "pull", "12"]]
+  const queries = [["inbox", "issues", 1], ["inbox", "count", "alice", {}], ["inbox-issue", "project"], ["workspace", "pull", "12"],
+    ["workspace", "attachment", "agent", "alice", ""]]
     .map((parts) => ["cnb", "host", ...parts]);
   const alice = { username: "alice", cliVersion: "1.24.14" };
   const bob = { ...alice, username: "bob" };

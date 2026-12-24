@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  classifyFailure,
   formatRelativeTime,
   localizeState,
   matchesInboxFilter,
@@ -53,4 +54,21 @@ test("splitRepoPath, localizeState, and matchesInboxFilter cover title, number, 
   assert.equal(matchesInboxFilter(item, "林清"), true);
   assert.equal(matchesInboxFilter(item, "FEATURE"), true);
   assert.equal(matchesInboxFilter(item, "bug"), false);
+  assert.equal(matchesInboxFilter(item, " 预览  林清 "), true);
+  assert.equal(matchesInboxFilter(item, "预览 #42 feature"), true);
+  assert.equal(matchesInboxFilter(item, "atlas-docs 导出", "demo-team/atlas-docs"), true);
+  assert.equal(matchesInboxFilter(item, "demo-team/atlas-docs 预览", "demo-team/atlas-docs"), true);
+  assert.equal(matchesInboxFilter(item, "demo-team/atlas-docs"), false);
+  assert.equal(matchesInboxFilter(item, "预览 #43"), false);
+  assert.equal(matchesInboxFilter({ ...item, resource: "pulls" }, "pr"), true);
+});
+
+test("classifyFailure separates permissions, auth, network, contract and changed relations", () => {
+  assert.equal(classifyFailure("令牌或 CNB 账号权限不足（HTTP 403）").kind, "permission");
+  assert.equal(classifyFailure("CNB 登录已失效或当前接口拒绝访问（HTTP 401）").kind, "auth");
+  assert.equal(classifyFailure("连接 CNB 失败，请检查 daemon 的网络后重试").kind, "network");
+  assert.equal(classifyFailure("CNB 请求超时，请重试").kind, "network");
+  assert.equal(classifyFailure("CNB 响应字段不符合接口契约：sha").kind, "contract");
+  assert.equal(classifyFailure("这个 ISSUE 关联了多个工作区，请先解除重复关联").kind, "conflict");
+  assert.equal(classifyFailure("服务器返回未知错误").kind, "other");
 });

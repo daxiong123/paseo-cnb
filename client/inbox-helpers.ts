@@ -60,12 +60,63 @@ export function splitRepoPath(path: string): { org: string; name: string } {
   return { org: path.slice(0, index + 1), name: path.slice(index + 1) };
 }
 
-export function matchesInboxFilter(item: InboxItem, rawQuery: string): boolean {
-  const query = rawQuery.trim().toLowerCase();
-  if (!query) return true;
-  if (item.title.toLowerCase().includes(query)) return true;
-  if (item.number.includes(query) || `#${item.number}`.includes(query)) return true;
-  if (item.author && item.author.toLowerCase().includes(query)) return true;
-  if (item.labels?.some((label) => label.name.toLowerCase().includes(query))) return true;
-  return false;
+export function matchesInboxFilter(item: InboxItem, rawQuery: string, repositoryPath = ""): boolean {
+  const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const kind = item.resource === "pulls" ? "pr pull 合并请求" : "ISSUE 议题";
+  const haystack = [
+    item.title,
+    `#${item.number}`,
+    item.number,
+    item.author ?? "",
+    item.state,
+    kind,
+    repositoryPath,
+    ...(item.labels?.map((label) => label.name) ?? []),
+  ].join("\n").toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+export type FailureKind = "permission" | "auth" | "network" | "contract" | "conflict" | "other";
+
+export function classifyFailure(message: string): { kind: FailureKind; title: string } {
+  if (/HTTP 401|登录已失效|登录不可用|未登录/.test(message)) {
+    return { kind: "auth", title: "CNB 登录已失效" };
+  }
+  if (/HTTP 403|权限不足|没有读取权限|拒绝访问/.test(message)) {
+    return { kind: "permission", title: "当前账号无权访问此仓库" };
+  }
+  if (/超时|连接 CNB 失败|网络|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN/i.test(message)) {
+    return { kind: "network", title: "网络或 daemon 连接失败" };
+  }
+  if (/接口契约|无效的 JSON|响应结构|无法确认两个路径/.test(message)) {
+    return { kind: "contract", title: "CNB 响应或仓库身份异常" };
+  }
+  if (/多个工作区|已变化|不一致|重复关联|冲突/.test(message)) {
+    return { kind: "conflict", title: "关联状态已变化，请刷新后重试" };
+  }
+  return { kind: "other", title: "读取失败" };
+}
+
+export type InboxOrder = "recent" | "old" | "comments";
+
+// A failed append may leave the earlier pages visible only while the original scope is still valid.
+export function canRetainPages(error: Error): boolean {
+  const { message } = error;
+  const { kind } = classifyFailure(message);
+  return kind !== "auth" && kind !== "permission" && kind !== "conflict"
+    && !/HTTP 404|不可访问|cnb[ -]cli|凭据|已有新提交|已指向其他|未发现 CNB 远端|配对配置无效|发现多个 CNB 仓库|无法确认两个路径|工作区不存在|无法读取项目的 Git/i.test(message);
+}
+
+export function sortInboxItems(items: InboxItem[], order: InboxOrder) {
+  return [...items].sort((left, right) => {
+    if (order === "comments") {
+      const difference = (right.commentCount ?? 0) - (left.commentCount ?? 0);
+      if (difference) return difference;
+    }
+    const a = Date.parse(left.updatedAt ?? "");
+    const b = Date.parse(right.updatedAt ?? "");
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return Number.isFinite(b) ? 1 : Number.isFinite(a) ? -1 : 0;
+    return order === "old" ? a - b : b - a;
+  });
 }

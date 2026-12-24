@@ -1,12 +1,15 @@
-import { defineAttachmentSource, defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const issueKey = "better-paseo-cnb.issue";
+// Transient setup data. The creation hook replaces it with the normal workspace association.
+export const issueSelectionKey = "better-paseo-cnb.issue-selection";
 export const shareKey = "better-paseo-cnb.share-url";
 export const slug = z.string().max(512).regex(/^[\w-][\w.-]*(?:\/[\w-][\w.-]*)+$/);
 export const number = z.string().regex(/^[1-9]\d{0,19}$/);
 export const resource = z.enum(["issues", "pulls"]);
-export const repository = z.object({ id: z.string().min(1), path: slug, webUrl: z.url() })
+const repositoryIdentity = z.object({ id: z.string().min(1), path: slug });
+export const repository = repositoryIdentity.extend({ webUrl: z.url() })
   .refine((repo) => repo.webUrl === `https://cnb.cool/${repo.path}`, { path: ["webUrl"], message: "仓库链接与路径不一致" });
 export const automation = z.object({
   repositoryId: z.string().min(1),
@@ -19,6 +22,9 @@ export const preferences = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    preferPluginLinks: z.boolean().default(true),
+    chatLinks: z.boolean().default(true),
+    directChatLinks: z.boolean().default(false),
     projects: z.record(z.string(), repository).default({}),
     automation: z.record(z.string(), automation).default({}),
   }),
@@ -30,11 +36,14 @@ export const itemLabel = z.object({
   name: z.string().min(1).max(100),
   color: z.string().regex(/^#[0-9a-f]{6}$/i).optional(),
 });
-export const listEntry = entry.extend({
+const itemMeta = {
   author: z.string().min(1).max(200).optional(),
   updatedAt: z.string().min(1).max(64).optional(),
   labels: z.array(itemLabel).max(20).optional(),
   commentCount: z.number().int().nonnegative().optional(),
+};
+export const listEntry = entry.extend({
+  ...itemMeta,
   draft: z.boolean().optional(),
 });
 const linked = z.object({ id: workspaceId, title: z.string() });
@@ -87,6 +96,8 @@ export const listItems = defineRpc({
   input: workspace.extend({
     resource,
     repository: slug,
+    repositoryId: z.string().min(1).optional(),
+    username: z.string().min(1).optional(),
     page: z.number().int().min(1),
     keyword: z.string().trim().max(255),
   }),
@@ -95,28 +106,67 @@ export const listItems = defineRpc({
 
 export const getItem = defineRpc({
   name: "cnb.item",
-  input: workspace.extend({ resource: z.literal("issues"), number, repository: slug }),
-  output: entry.extend({ body: z.string(), workspace: linked.nullable(), related: z.array(linked) }),
+  input: workspace.extend({
+    resource: z.literal("issues"), number, repository: slug, repositoryId: z.string().min(1).optional(),
+    username: z.string().min(1).optional(),
+  }),
+  output: entry.extend({ ...itemMeta, body: z.string(), workspace: linked.nullable(), related: z.array(linked) }),
 });
 
-const projectIssue = z.object({ projectId: z.string().min(1), repository: slug, number });
+const projectIssue = z.object({ projectId: z.string().min(1), repository: slug, repositoryId: z.string().min(1), number });
 export const inboxIssue = defineRpc({
   name: "cnb.inbox-issue",
-  input: projectIssue,
+  input: projectIssue.extend({ username: z.string().min(1).optional() }),
   output: entry.extend({
+    ...itemMeta,
     body: z.string(),
     repositoryId: z.string().min(1),
     workspace: linked.nullable(),
+    related: z.array(linked),
+    linkedBranch: z.string().nullable(),
     branches: z.array(z.string()),
     base: z.string().nullable(),
     workspaceError: z.string().nullable(),
   }),
 });
 
+export const issueComment = z.object({
+  id: z.string().min(1).max(200),
+  author: z.string().min(1).max(200),
+  body: z.string(),
+  createdAt: z.string().max(64).optional(),
+});
+const issueCommentTarget = {
+  repository: slug,
+  repositoryId: z.string().min(1),
+  number,
+};
+const commentsPage = { ...issueCommentTarget, username: z.string().min(1).optional(), page: z.number().int().min(1) };
+const commentSubmission = {
+  ...issueCommentTarget, requestId, username: z.string().min(1),
+  body: z.string().trim().min(1).max(20_000),
+};
+export const issueComments = defineRpc({
+  name: "cnb.issue-comments",
+  input: z.discriminatedUnion("scope", [
+    z.object({ scope: z.literal("project"), projectId: z.string().min(1), ...commentsPage }),
+    z.object({ scope: z.literal("workspace"), workspaceId: z.string().min(1), ...commentsPage }),
+  ]),
+  output: z.object({ items: z.array(issueComment), more: z.boolean() }),
+});
+export const postIssueComment = defineRpc({
+  name: "cnb.issue-comment",
+  input: z.discriminatedUnion("scope", [
+    z.object({ scope: z.literal("project"), projectId: z.string().min(1), ...commentSubmission }),
+    z.object({ scope: z.literal("workspace"), workspaceId: z.string().min(1), ...commentSubmission }),
+  ]),
+  output: z.object({ comment: issueComment }),
+});
+
 export const createIssueWorkspace = defineRpc({
   name: "cnb.issue-workspace",
-  input: projectIssue.extend({ repositoryId: z.string().min(1), base: z.string().min(1).max(512), requestId }),
-  output: z.object({ workspace: linked }),
+  input: projectIssue.extend({ base: z.string().min(1).max(512), requestId, provider: z.string().min(1).max(512).optional() }),
+  output: z.object({ workspace: linked, agentId: z.string().optional() }),
 });
 
 export const changeShareUrl = defineRpc({
@@ -158,6 +208,7 @@ export const issueAction = defineRpc({
     workspace.extend({ action: z.literal("unlink"), number, repositoryId: z.string().min(1) }),
     workspace.extend({
       action: z.literal("start"),
+      linkedOnly: z.boolean().optional(),
       requestId,
       number,
       repositoryId: z.string().min(1),
@@ -168,24 +219,71 @@ export const issueAction = defineRpc({
   output: z.object({ workspace: linked, agentId: z.string().optional() }),
 });
 
-export const searchIssues = defineRpc({
-  name: "cnb.attachment",
-  input: z.object({ query: z.string().trim().max(2048) }),
-  output: z.object({ items: z.array(z.object({
-    id: z.string(),
-    identifier: z.string(),
-    title: z.string(),
-    url: z.url(),
-    text: z.string(),
-    resourceType: z.literal("issue"),
-  })) }),
+export const issueReference = z.object({
+  repository: repositoryIdentity,
+  number,
+  title: z.string(),
+  url: z.url(),
+  body: z.string(),
+  truncated: z.boolean(),
+});
+export type IssueReference = z.infer<typeof issueReference>;
+
+const attachmentQuery = z.string().trim().max(2048);
+const attachmentScope = workspace.extend({ username: z.string().min(1) });
+const project = z.object({ projectId: z.string().min(1) });
+
+export const hasCnbRemote = defineRpc({
+  name: "cnb.has-remote",
+  input: z.union([workspace.strict(), project.strict()]),
+  output: z.boolean(),
 });
 
-export const cnbIssues = defineAttachmentSource({
-  id: "cnb-issue",
-  title: "CNB ISSUE",
-  icon: "CircleDot",
-  pickerTitle: "添加 CNB ISSUE",
-  searchPlaceholder: "粘贴完整的 CNB ISSUE 链接",
-  search: searchIssues,
+// A narrow screen can temporarily unmount the only editable draft. Remember
+// a pending removal without storing the draft or the ISSUE body in metadata.
+export const issueRemoval = issueReference.pick({ number: true, url: true })
+  .extend({ clearing: z.literal(true) }).strict();
+
+export const issueSelection = project.extend({
+  username: z.string().min(1),
+  repository: repositoryIdentity,
+  number,
+}).strict();
+
+export const newWorkspaceIssues = defineRpc({
+  name: "cnb.new-workspace-issues",
+  input: project.extend({ query: attachmentQuery }).strict(),
+  output: z.object({
+    username: z.string().min(1),
+    repository: repositoryIdentity,
+    items: z.array(entry.pick({ number: true, title: true }).extend({ linked: z.boolean() })),
+  }),
+});
+
+export const newWorkspaceAttachment = defineRpc({
+  name: "cnb.new-workspace-attachment",
+  input: issueSelection,
+  output: issueReference,
+});
+
+export const searchIssues = defineRpc({
+  name: "cnb.attachment",
+  input: z.object({ query: attachmentQuery, username: z.string().min(1) }),
+  output: z.object({ items: z.array(issueReference) }),
+});
+
+export const attachmentPage = defineRpc({
+  name: "cnb.attachment-page",
+  input: attachmentScope.extend({
+    query: attachmentQuery, page: z.number().int().positive(), expected: repositoryIdentity.optional(),
+  }).refine(({ page, expected }) => page === 1 || !!expected, { message: "加载更多前请确认当前仓库" }),
+  output: z.object({
+    repository: repositoryIdentity, linkedNumber: number.nullable(), items: z.array(listEntry), more: z.boolean(),
+  }),
+});
+
+export const attachmentItem = defineRpc({
+  name: "cnb.attachment-item",
+  input: attachmentScope.extend({ expected: repositoryIdentity, number }),
+  output: issueReference,
 });

@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { number, slug, type resource as resourceSchema } from "../shared/cnb.ts";
-import { branchName, buildId, sha, side, type inboxKind } from "../shared/pulls.ts";
+import { branchName, buildId, failed, inboxPageSize, sha, side, type inboxKind } from "../shared/pulls.ts";
 import type { Repository, Send } from "./cnb.ts";
 
 export const row = z.object({ number, title: z.string(), state: z.string(), is_merged: z.boolean().optional() });
@@ -33,12 +34,26 @@ const pullDetail = row.extend({
   is_wip: z.boolean(),
   reviewers: z.array(z.object({ user: z.object({ username: z.string() }), review_state: z.string() })).nullish(),
 });
-const check = z.object({ context: z.string(), state: z.string(), description: z.string().nullish() });
+const check = z.object({ context: z.string(), state: z.string(), description: z.string().nullish() })
+  .transform((item) => ({ name: item.context, state: item.state, description: item.description ?? "" }));
+const commit = z.object({ sha, parents: z.array(z.object({ sha })) });
 const checks = z.object({
   sha: sha.or(z.literal("")).nullish(),
   state: z.string().nullish(),
   statuses: z.array(check).nullish(),
 });
+
+// Git returns individual checks without the PR endpoint's aggregate state.
+function checkState(items: z.infer<typeof check>[]) {
+  const states = items.map((item) => item.state.toLowerCase());
+  if (!states.length) return "";
+  if (states.some(failed)) return "failure";
+  if (states.some((state) => state === "pending" || state === "running")) return "pending";
+  if (states.every((state) => state === "skipped")) return "skipped";
+  if (states.every((state) => ["success", "passed", "skipped"].includes(state))) return "success";
+  return "unknown";
+}
+
 const stage = z.object({ id: buildId, name: z.string(), status: z.string() });
 const pipelines = z.object({
   pipelinesStatus: z.record(z.string(), z.object({ id: buildId, stages: z.array(stage).nullish() })).nullish(),
@@ -66,8 +81,13 @@ const inline = comments.extend({
   path: z.string(), end_line: z.number().int(), end_side: side.or(z.literal("")).nullish(),
   commit_hash: sha.or(z.literal("")).nullish(),
 });
-const pageSize = 20;
+const buildPageSize = 20;
 const feedbackPageSize = 10;
+
+function inboxPageKey(groups: { number: string }[][]) {
+  const ids = groups.map((items) => items.map((item) => item.number));
+  return createHash("sha256").update(JSON.stringify(ids)).digest("hex");
+}
 const operationMarker = /(?:^|\n\n)<!-- better-paseo-cnb:(?:review:[a-zA-Z0-9_-]{16,100}|npc:[0-9a-f]{40,64}) -->$/;
 
 export function entry(repo: Repository, resource: z.infer<typeof resourceSchema>, item: z.infer<typeof row>) {
@@ -182,27 +202,40 @@ export function pullApi(send: Send, token: string) {
       });
       return overview(repo, result);
     },
-    async pullChecks(repo: Repository, id: string, head: string) {
+    async pullChecks(repo: Repository, id: string) {
       const result = await send(`${pullPath(repo, id)}/commit-statuses`, checks);
       const statuses = result.statuses ?? [];
-      const reportedSha = result.sha || "";
-      if (!reportedSha && statuses.length > 0) throw new Error("CNB 响应字段不符合接口契约：sha");
-      if (reportedSha && reportedSha !== head) throw new Error("检查对应的提交已变化，请刷新 PR");
-      return { state: result.state ?? "", checks: statuses.map((item) => ({
-        name: item.context, description: item.description ?? "", state: item.state,
-      })) };
+      if (!result.sha && statuses.length > 0) throw new Error("CNB 响应字段不符合接口契约：sha");
+      return { sha: result.sha || null, state: result.state || checkState(statuses), checks: statuses };
     },
-    async failureBuilds(repo: Repository, head: string) {
-      const result = await send(`/${repo.path}/-/build/logs?sha=${sha.parse(head)}&status=error&page=1&page_size=20`, builds);
+    async commitChecks(path: string, head: string) {
+      const items = await send(`/${slug.parse(path)}/-/git/commit-statuses/${sha.parse(head)}`, z.array(check));
+      return { state: checkState(items), checks: items };
+    },
+    async commitParents(repo: Repository, hash: string) {
+      const data = await send(`/${slug.parse(repo.path)}/-/git/commits/${sha.parse(hash)}`, commit);
+      if (data.sha !== hash) throw new Error("CNB 返回的提交与 PR 检查对应的提交不一致");
+      return data.parents.map((parent) => parent.sha);
+    },
+    async failureBuilds(repo: Repository, head: string, page = 1, sn?: string) {
+      const query = new URLSearchParams({
+        sha: sha.parse(head), status: "error", page: String(page), page_size: String(buildPageSize),
+      });
+      if (sn !== undefined) query.set("sn", buildId.parse(sn));
+      const result = await send(`/${repo.path}/-/build/logs?${query}`, builds);
       const items = result.data ?? [];
       if (items.some((item) => item.sha !== head || item.slug !== repo.path)) {
         throw new Error("CNB 返回的构建与请求的仓库或提交不一致");
       }
+      if (items.some((item) => !failed(item.status))) {
+        throw new Error("返回的构建不在当前提交的失败构建中，请刷新检查");
+      }
       const moreBuilds = typeof result.hasMore === "boolean"
         ? result.hasMore
         : typeof result.total === "number"
-          ? result.total > items.length
-          : items.length === 20;
+          ? result.total > (page - 1) * buildPageSize + items.length
+          : items.length === buildPageSize;
+      if (moreBuilds && !items.length) throw new Error("CNB 构建分页未推进，返回空页却仍有下一页");
       return {
         builds: items.map((item) => ({ id: item.sn, title: item.title || item.sn, state: item.status, event: item.event })),
         moreBuilds,
@@ -290,8 +323,17 @@ export function pullApi(send: Send, token: string) {
       return { id: comment.id };
     },
     async inbox(repo: Repository, kind: z.infer<typeof inboxKind>, username: string, page: number) {
-      const resource: z.infer<typeof resourceSchema> = kind === "issues" || kind === "assigned" ? "issues" : "pulls";
-      const query = new URLSearchParams({ state: "open", page: String(page), page_size: String(pageSize) });
+      const query = new URLSearchParams({
+        state: "open", order_by: "-updated_at", page: String(page), page_size: String(inboxPageSize),
+      });
+      if (kind === "all") {
+        const groups = await Promise.all((["issues", "pulls"] as const).map(async (resource) => {
+          const rows = await send(`/${repo.path}/-/${resource}?${query}`, z.array(inboxRow));
+          return rows.map((item) => inboxEntry(repo, resource, item));
+        }));
+        return { items: groups.flat(), more: groups.some((items) => items.length === inboxPageSize), pageKey: inboxPageKey(groups) };
+      }
+      const resource = kind === "issues" || kind === "assigned" ? "issues" : "pulls";
       if (kind === "assigned") query.set("assignees", username);
       if (kind === "authored") query.set("authors", username);
       if (kind === "review") query.set("reviewers", username);
@@ -303,7 +345,10 @@ export function pullApi(send: Send, token: string) {
           ? { ...item, is_wip: item.is_wip ?? detail.is_wip }
           : null;
       }))).filter((item) => item !== null);
-      return { items: pending.map((item) => inboxEntry(repo, resource, item)), more: items.length === pageSize };
+      return {
+        items: pending.map((item) => inboxEntry(repo, resource, item)),
+        more: items.length === inboxPageSize, pageKey: inboxPageKey([items]),
+      };
     },
   };
 }
