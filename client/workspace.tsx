@@ -1,28 +1,49 @@
-import { useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { RpcOutput } from "@getpaseo/plugin";
-import { openExternalUrl, usePaseo, useRpc, useSettings, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { Icon, Markdown, SettingsSelect } from "@getpaseo/plugin/client/ui";
-import { getItem, inspectRepository, issueAction, listItems, newRequestId, number, preferences, slug, workspaceContext } from "../shared/cnb";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ScrollView, Text, View } from "react-native";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRpc, useSettings, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { getItem, hasCnbRemote, inspectRepository, issueAction, listItems, number, preferences, workspaceContext } from "../shared/cnb";
+import { useOpenCnbDetail } from "./cnb-links";
+import { parseCnbLink, cnbLinkTitle } from "../shared/links";
 import { ActivityPanel } from "./activity";
 import { CurrentPullPanel } from "./current-pull";
-import { localizeState, splitRepoPath, tintColor } from "./inbox-helpers";
-import { CnbAccount } from "./settings";
-import { PullDetail } from "./pull";
-import { ActionButton, monoFont, PullError, PullInput, SectionCard, SegmentedTabs, StatusPill, TriageRow } from "./pull-ui";
+import { IssueDetail } from "./issue-detail";
+import { canRetainPages, splitRepoPath } from "./inbox-helpers";
+import { CnbAccount, usePageRequest } from "./settings";
+import { PullDetail, useReviewDrafts } from "./pull";
+import {
+  ActionButton, EmptyState, IconButton, PullError, PullInput, SearchField, SectionCard, SegmentedTabs, SpinnerText, StatusPill,
+  TriageRow,
+} from "./pull-ui";
+import type { RpcOutput } from "@getpaseo/plugin";
 
 type Context = RpcOutput<typeof workspaceContext>;
-type Item = RpcOutput<typeof getItem>;
+type ListPage = RpcOutput<typeof listItems>;
 type Panel = PluginWorkspacePanelProps;
-type Resource = "issues" | "pulls";
+type Tab = "issues" | "pulls" | "activity";
 
 const resourceTabs = [
-  { value: "issues", label: "ISSUE" },
-  { value: "pulls", label: "PR" },
+  { value: "issues", label: "ISSUE", icon: "CircleDot" },
+  { value: "pulls", label: "PR", icon: "GitPullRequest" },
+  { value: "activity", label: "动态", icon: "Activity" },
 ] as const;
 
+function nextListPage(last: ListPage, pages: ListPage[], lastPage: number) {
+  if (!last.more) return undefined;
+  const previousNumbers = new Set(pages.slice(0, -1).flatMap((page) => page.items.map((item) => item.number)));
+  return last.items.some((item) => !previousNumbers.has(item.number)) ? lastPage + 1 : undefined;
+}
+
 export function CnbWorkspacePanel(props: Panel) {
+  return (
+    <CnbAccount hostId={props.host.id} theme={props.theme}>
+      <Workspace key={props.workspaceId} {...props} />
+    </CnbAccount>
+  );
+}
+
+function Workspace(props: Panel) {
   const { host, theme, layout, workspaceId } = props;
   const readContext = useRpc(workspaceContext);
   const inspect = useRpc(inspectRepository);
@@ -31,18 +52,20 @@ export function CnbWorkspacePanel(props: Panel) {
   const queryClient = useQueryClient();
   const [url, setUrl] = useState("");
   const [pairingOpen, setPairingOpen] = useState(false);
+  const colors = theme.colors;
 
   const context = useQuery({
     queryKey: ["cnb", host.id, workspaceId, "context"],
     queryFn: () => readContext({ workspaceId }),
     retry: false,
   });
+  const contextData = context.isSuccess ? context.data : undefined;
 
-  const projectId = context.data?.projectId;
-  const repo = context.data?.repository;
+  const projectId = contextData?.projectId;
+  const repo = contextData?.repository;
   const manual = projectId && settings.status === "ready" && Boolean(settings.values.projects[projectId]);
-  const currentIssue = context.data?.issue;
-  const staleIssue = currentIssue && !context.data?.repositoryError && currentIssue.repositoryId !== repo?.id ? currentIssue : null;
+  const currentIssue = contextData?.issue;
+  const staleIssue = currentIssue && !contextData?.repositoryError && currentIssue.repositoryId !== repo?.id ? currentIssue : null;
 
   const unlink = useMutation({
     mutationFn: (issue: NonNullable<Context["issue"]>) => run({
@@ -58,7 +81,7 @@ export function CnbWorkspacePanel(props: Panel) {
       if (address === null) {
         delete projects[projectId];
       } else {
-        if (repo && context.data?.issue) throw new Error("请先解除当前工作区的 ISSUE 关联");
+        if (repo && contextData?.issue) throw new Error("请先解除当前工作区的 ISSUE 关联");
         projects[projectId] = await inspect({ workspaceId, url: address });
       }
       const saved = await settings.save({ ...settings.values, projects }, settings.revision);
@@ -71,78 +94,73 @@ export function CnbWorkspacePanel(props: Panel) {
 
   const error = context.error?.message
     ?? (settings.status === "invalid" || settings.status === "error" ? settings.error : null)
-    ?? settings.saveError ?? pair.error?.message ?? unlink.error?.message ?? context.data?.repositoryError;
+    ?? settings.saveError ?? pair.error?.message ?? unlink.error?.message ?? contextData?.repositoryError;
   const busy = pair.isPending || settings.saving;
-  const colors = theme.colors;
   const repoParts = repo ? splitRepoPath(repo.path) : null;
-  const showManualForm = !repo || (pairingOpen && !context.data?.issue);
+  const showManualForm = !repo || (pairingOpen && !contextData?.issue);
 
-  return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: colors.surface0 }}
-      contentContainerStyle={{ padding: layout.compact ? 12 : 16, gap: 12 }}
-    >
+  const header = (
+    <>
       <PullError
         theme={theme}
         error={error}
         retry={context.error ? () => { void context.refetch(); } : undefined}
       />
 
-      {context.isFetching && !context.data && (
-        <View style={{
-          padding: 14,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: colors.border,
-          backgroundColor: colors.surface1,
-        }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>正在读取工作区…</Text>
-        </View>
-      )}
+      {context.isFetching && !contextData ? (
+        <SectionCard theme={theme} padding={14}>
+          <SpinnerText theme={theme} text="正在读取工作区…" />
+        </SectionCard>
+      ) : null}
 
-      {context.isSuccess && settings.status === "ready" && (
+      {contextData && settings.status === "ready" ? (
         <>
-          {/* Compact Repository Header Strip */}
           <SectionCard theme={theme} padding={12}>
             <View style={{ gap: 10 }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 140 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 130 }}>
                   <Icon name="BookMarked" size={14} color={colors.foregroundMuted} />
                   {repoParts ? (
-                    <Text numberOfLines={1} style={{ fontSize: 13, flexShrink: 1 }}>
+                    <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13, flexShrink: 1 }}>
                       {repoParts.org ? <Text style={{ color: colors.foregroundMuted }}>{repoParts.org}</Text> : null}
                       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{repoParts.name}</Text>
                     </Text>
                   ) : (
                     <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                      {context.data.remotes.length === 1 ? context.data.remotes[0] : "CNB 仓库未配对"}
+                      {contextData.remotes.length === 1 ? contextData.remotes[0] : "CNB 仓库未配对"}
                     </Text>
                   )}
-                  {repo && (
-                    <StatusPill theme={theme} label={manual ? "手动选择" : "Git 识别"} tone="muted" />
-                  )}
+                  {repo ? <StatusPill theme={theme} label={manual ? "手动选择" : "Git 识别"} tone="muted" /> : null}
                 </View>
 
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  {repo && !context.data.issue && (
-                    <ActionButton
+                  {repo && !contextData.issue ? (
+                    <IconButton
                       theme={theme}
+                      icon="Settings2"
                       label={pairingOpen ? "收起" : "换仓库"}
+                      active={pairingOpen}
                       disabled={busy}
                       onPress={() => setPairingOpen(!pairingOpen)}
                     />
-                  )}
-                  <ActionButton
+                  ) : null}
+                  <IconButton
                     theme={theme}
                     icon="RefreshCw"
                     label={context.isFetching ? "读取中" : "刷新"}
                     disabled={context.isFetching}
-                    onPress={() => { void queryClient.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId] }); }}
+                    onPress={() => {
+                      void queryClient.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId] });
+                      void queryClient.invalidateQueries({ queryKey: [hasCnbRemote.name, host.id, workspaceId] });
+                      if (projectId && repo) {
+                        void queryClient.invalidateQueries({ queryKey: ["cnb", host.id, "activity", projectId, repo.id] });
+                      }
+                    }}
                   />
                 </View>
               </View>
 
-              {staleIssue && (
+              {staleIssue ? (
                 <View style={{
                   flexDirection: "row",
                   alignItems: "center",
@@ -151,8 +169,8 @@ export function CnbWorkspacePanel(props: Panel) {
                   padding: 10,
                   borderRadius: 8,
                   borderWidth: 1,
-                  borderColor: tintColor(colors.statusWarning, 0.3) ?? colors.statusWarning,
-                  backgroundColor: tintColor(colors.statusWarning, 0.09) ?? colors.surface1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
                   flexWrap: "wrap",
                 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 160 }}>
@@ -164,23 +182,25 @@ export function CnbWorkspacePanel(props: Panel) {
                   <ActionButton
                     theme={theme}
                     variant="danger"
+                    small
                     label={unlink.isPending ? "解除中" : "解除旧关联"}
                     disabled={unlink.isPending}
                     onPress={() => unlink.mutate(staleIssue)}
                   />
                 </View>
-              )}
+              ) : null}
 
-              {!repo && context.data.remotes.length > 1 && !context.data.repositoryError && (
+              {!repo && contextData.remotes.length > 1 && !contextData.repositoryError ? (
                 <View style={{ gap: 6 }}>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, lineHeight: 18 }}>
                     项目存在多个 CNB 远端，请选择此项目要使用的仓库：
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    {context.data.remotes.map((remote) => (
+                    {contextData.remotes.map((remote) => (
                       <ActionButton
                         key={remote}
                         theme={theme}
+                        small
                         icon="GitBranch"
                         label={remote}
                         disabled={busy}
@@ -189,11 +209,11 @@ export function CnbWorkspacePanel(props: Panel) {
                     ))}
                   </View>
                 </View>
-              )}
+              ) : null}
 
-              {showManualForm && (
+              {showManualForm ? (
                 <View style={{ gap: 8, paddingTop: repo ? 4 : 0 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <PullInput
                       theme={theme}
                       autoCapitalize="none"
@@ -202,241 +222,243 @@ export function CnbWorkspacePanel(props: Panel) {
                       placeholder="https://cnb.cool/组织/仓库"
                       value={url}
                       onChangeText={setUrl}
-                      style={{ flex: 1 }}
+                      style={{ flex: 1, minWidth: 170 }}
                     />
                     <ActionButton
                       theme={theme}
                       variant="primary"
+                      small
                       label={busy ? "校验中" : "校验并选择"}
                       disabled={busy || !url.trim()}
                       onPress={() => pair.mutate(url.trim())}
                     />
                   </View>
-                  {manual && (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                    手动选择保存在此项目，项目内其他 worktree 共享。校验会读取仓库身份与 ISSUE/PR 权限。
+                  </Text>
+                  {manual ? (
                     <View style={{ alignSelf: "flex-start" }}>
                       <ActionButton
                         theme={theme}
+                        small
                         icon="RotateCcw"
                         label="恢复从 Git 识别"
                         disabled={busy}
                         onPress={() => pair.mutate(null)}
                       />
                     </View>
-                  )}
+                  ) : null}
                 </View>
-              )}
+              ) : null}
             </View>
           </SectionCard>
-
-          {repo && (
-            <CnbAccount hostId={host.id} theme={theme}>
-              <RepositoryPanel
-                key={repo.id}
-                {...props}
-                repository={repo.path}
-                repositoryId={repo.id}
-                repositoryContext={context.data}
-                staleIssue={Boolean(staleIssue)}
-              />
-              <ActivityPanel
-                key={`activity:${repo.id}`}
-                {...props}
-                projectId={context.data.projectId}
-                repositoryId={repo.id}
-                share={context.data.shareUrl}
-                canShare={Boolean(currentIssue && !staleIssue)}
-              />
-            </CnbAccount>
-          )}
         </>
-      )}
-    </ScrollView>
+      ) : null}
+    </>
+  );
+
+  if (!repo || !contextData || settings.status !== "ready") {
+    return (
+      <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }}
+        contentContainerStyle={{ padding: layout.compact ? 12 : 16, gap: 12 }}>
+        {header}
+      </ScrollView>
+    );
+  }
+  return (
+    <RepositoryPanel
+      key={JSON.stringify([host.id, workspaceId, contextData.projectId, repo.id, repo.path])}
+      {...props}
+      header={header}
+      repository={repo.path}
+      repositoryId={repo.id}
+      repositoryContext={contextData}
+      canShare={Boolean(currentIssue && !staleIssue)}
+    />
   );
 }
 
-function RepositoryPanel({ repositoryContext: context, repository, repositoryId, staleIssue, ...props }: Panel & {
+function RepositoryPanel(props: Panel & {
   repositoryContext: Context;
   repository: string;
   repositoryId: string;
-  staleIssue: boolean;
+  header: ReactNode;
+  canShare: boolean;
 }) {
-  const { host, workspaceId, theme, layout } = props;
+  const { host, workspaceId, theme, layout, navigation, repositoryContext: context, repository, repositoryId, header, canShare } = props;
+  const cache = useQueryClient();
   const list = useRpc(listItems);
+  const { username, request } = usePageRequest();
   const readItem = useRpc(getItem);
-  const [resource, setResource] = useState<Resource>("issues");
+  const [tab, setTab] = useState<Tab>("issues");
   const [search, setSearch] = useState("");
   const [keyword, setKeyword] = useState("");
-  const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<string | null>(null);
   const [searchError, setSearchError] = useState("");
+  const review = useReviewDrafts();
+  const colors = theme.colors;
+  const [width, setWidth] = useState(0);
+  const compact = layout.compact || (width > 0 && width < 440);
+  const resource: "issues" | "pulls" = tab === "pulls" ? "pulls" : "issues";
 
-  const exactNumber = number.safeParse(search.trim().replace(/^#/, ""));
-  const reference = /^https:\/\/cnb\.cool\/(.+)\/-\/pulls\/([1-9]\d{0,19})\/?(?:[?#][^\s]*)?$/.exec(search.trim());
-  const hasPullLink = Boolean(reference && slug.safeParse(reference[1]).success);
-
-  const listQuery = useQuery({
-    queryKey: ["cnb", host.id, workspaceId, "list", resource, page, keyword, repositoryId],
-    queryFn: () => list({ workspaceId, repository, resource, page, keyword: resource === "issues" ? keyword : "" }),
-    enabled: !selected,
+  const openLink = useOpenCnbDetail();
+  const searchText = search.trim();
+  const exactNumber = number.safeParse(searchText.replace(/^#/, ""));
+  const resourceLink = parseCnbLink(searchText);
+  const isUrl = /:\/\//.test(searchText);
+  const pullFilter = resource === "pulls" && !exactNumber.success && !isUrl ? searchText.toLocaleLowerCase() : "";
+  const listEnabled = tab !== "activity" && selected === null;
+  const listQuery = useInfiniteQuery({
+    queryKey: ["cnb", host.id, workspaceId, "list", username, context.projectId, repositoryId, repository, resource, resource === "issues" ? keyword : ""],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) => request((username) => list({
+      workspaceId, repository, repositoryId, username, resource, page: pageParam, keyword: resource === "issues" ? keyword : "",
+    })),
+    getNextPageParam: nextListPage,
+    enabled: listEnabled,
     retry: false,
   });
   const detail = useQuery({
-    queryKey: ["cnb", host.id, workspaceId, "detail", resource, selected, repositoryId],
-    queryFn: () => readItem({ workspaceId, repository, resource: "issues", number: number.parse(selected) }),
-    enabled: selected !== null && resource === "issues",
+    queryKey: ["cnb", host.id, workspaceId, "detail", context.projectId, repositoryId, repository, resource, selected],
+    queryFn: () => request((username) => readItem({ workspaceId, repositoryId, repository, username, resource: "issues", number: number.parse(selected) })),
+    enabled: selected !== null && tab === "issues",
     retry: false,
   });
 
-  const rows = listQuery.isSuccess
-    ? listQuery.data.items.filter((item) => resource === "issues"
-      || item.title.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())
-      || (item.author?.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()) ?? false)
-      || (item.labels?.some((label) => label.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())) ?? false))
-    : [];
-  const colors = theme.colors;
+  const retainedPageError = listQuery.isFetchNextPageError && canRetainPages(listQuery.error);
+  const pages = listQuery.isSuccess || retainedPageError ? listQuery.data?.pages : undefined;
+  const pageCount = pages?.length ?? 0;
+  const items = useMemo(() => {
+    const byNumber = new Map<string, ListPage["items"][number]>();
+    for (const page of pages ?? []) {
+      for (const item of page.items) {
+        if (!byNumber.has(item.number)) byNumber.set(item.number, item);
+      }
+    }
+    return byNumber;
+  }, [pages]);
+  const rows = [...items.values()].filter((item) => !pullFilter
+    || item.title.toLocaleLowerCase().includes(pullFilter)
+    || item.author?.toLocaleLowerCase().includes(pullFilter)
+    || item.labels?.some((label) => label.name.toLocaleLowerCase().includes(pullFilter)));
+  const noProgress = Boolean(pages?.[pageCount - 1]?.more && !listQuery.hasNextPage);
+  const more = Boolean(pages && listQuery.hasNextPage);
+  const searchingPulls = Boolean(pullFilter && more && !listQuery.error);
+  const fetchNextPage = listQuery.fetchNextPage;
+  useEffect(() => {
+    if (listEnabled && searchingPulls && !listQuery.isFetching) {
+      void fetchNextPage({ cancelRefetch: false });
+    }
+  }, [fetchNextPage, listEnabled, searchingPulls, listQuery.isFetching, pageCount]);
 
-  function changeTab(tab: Resource) {
-    setResource(tab);
-    setPage(1);
+  function loadMore() {
+    void fetchNextPage({ cancelRefetch: false });
+  }
+
+  function changeTab(next: Tab) {
+    setTab(next);
     setSearch("");
     setKeyword("");
     setSelected(null);
     setSearchError("");
   }
-  function openPull(id: string) {
-    changeTab("pulls");
+  function openItem(resource: "issues" | "pulls", id: string) {
+    setTab(resource);
     setSelected(id);
+    setSearch("");
+    setKeyword("");
+    setSearchError("");
   }
   function runSearch() {
     setSearchError("");
     if (exactNumber.success) setSelected(exactNumber.data);
-    else if (resource === "pulls" && reference && hasPullLink) {
-      if (reference[1] === repository) openPull(reference[2]);
-      else setSearchError("此 PR 属于其他仓库，请在对应的工作区打开");
+    else if (resourceLink) {
+      if (resourceLink.repository === repository) openItem(resourceLink.resource, resourceLink.number);
+      else openLink(resourceLink);
+    } else if (isUrl) {
+      setSearchError("请粘贴完整的 CNB ISSUE 或 PR 链接");
     } else if (resource === "issues") {
-      setPage(1);
-      setKeyword(search.trim());
+      setKeyword(searchText);
     }
   }
+  async function refreshAfterIssueAction() {
+    await Promise.all([
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "list"] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "detail"] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, "inbox-issue", context.projectId, repositoryId] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "context"] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "current-pull"] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, "inbox"] }),
+      cache.invalidateQueries({ queryKey: ["cnb", host.id, "issue-comments"] }),
+    ]);
+  }
 
-  return (
-    <View style={{ gap: 12 }}>
-      {/* Resource Switcher + Linked Workspace Issue Pill */}
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <SegmentedTabs theme={theme} value={resource} options={resourceTabs} onChange={changeTab} />
-        {context.issue && !staleIssue && (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`打开当前工作区关联的 ISSUE #${context.issue.number}`}
-            onPress={() => { changeTab("issues"); setSelected(context.issue?.number ?? null); }}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: tintColor(colors.statusSuccess, 0.32) ?? colors.border,
-              backgroundColor: pressed ? colors.surface2 : (tintColor(colors.statusSuccess, 0.1) ?? colors.surface1),
-            })}
-          >
-            <Icon name="CircleDot" size={12} color={colors.statusSuccess} />
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
-              当前 ISSUE #{context.issue.number}
-            </Text>
-          </Pressable>
-        )}
-      </View>
+  const tabs = (
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+      <SegmentedTabs theme={theme} value={tab} options={resourceTabs} onChange={changeTab} fullWidth={compact} />
+      {context.issue && context.issue.repositoryId === repositoryId && tab !== "activity" ? (
+        <ActionButton
+          theme={theme}
+          small
+          icon="CircleDot"
+          label={`当前 ISSUE #${context.issue.number}`}
+          onPress={() => { setTab("issues"); setSelected(context.issue?.number ?? null); }}
+        />
+      ) : null}
+    </View>
+  );
 
-      {selected === null ? (
+  const contentStyle = { padding: compact ? 12 : 16, gap: 12, paddingBottom: 28 };
+  const listContent = (
+    <>
+      {header}
+      {tab !== "activity" ? (
         <>
-          <CurrentPullPanel {...props} repository={repository} repositoryContext={context} open={openPull} />
+          <CurrentPullPanel {...props} repository={repository} repositoryContext={context} open={(id) => openItem("pulls", id)} openIssue={(id) => openItem("issues", id)} />
+          {tabs}
 
-          {/* Unified Search + Action + Refresh Bar */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <View style={{
-              flex: 1,
-              minWidth: 160,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              paddingHorizontal: 9,
-              height: 34,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface0,
-            }}>
-              <Icon name="Search" size={13} color={colors.foregroundMuted} />
-              <TextInput
-                style={{ flex: 1, color: colors.foreground, fontSize: 12.5, paddingVertical: 0 }}
-                placeholderTextColor={colors.foregroundMuted}
-                accessibilityLabel={resource === "issues" ? "搜索 ISSUE" : "过滤 PR"}
-                placeholder={resource === "issues" ? "ISSUE 编号或关键词…" : "PR 编号、链接或当前页标题…"}
-                value={search}
-                onChangeText={(next) => {
-                  setSearch(next);
-                  setSearchError("");
-                  if (!next.trim() && keyword) {
-                    setKeyword("");
-                    setPage(1);
-                  }
-                }}
-                onSubmitEditing={runSearch}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              {search.length > 0 && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="清除搜索"
-                  onPress={() => { setSearch(""); setKeyword(""); setPage(1); setSearchError(""); }}
-                  hitSlop={6}
-                >
-                  <Icon name="X" size={13} color={colors.foregroundMuted} />
-                </Pressable>
-              )}
-            </View>
-
-            {exactNumber.success ? (
-              <ActionButton theme={theme} variant="primary" label={`打开 #${exactNumber.data}`} onPress={runSearch} />
-            ) : resource === "pulls" && hasPullLink ? (
-              <ActionButton theme={theme} variant="primary" label="查看 PR" onPress={runSearch} />
-            ) : resource === "issues" ? (
-              <ActionButton theme={theme} label="搜索" onPress={runSearch} />
-            ) : null}
-
-            <ActionButton
+            <SearchField
               theme={theme}
-              icon="RefreshCw"
-              label={listQuery.isFetching ? "读取中" : "刷新"}
-              disabled={listQuery.isFetching}
-              onPress={() => { void listQuery.refetch(); }}
+              value={search}
+              onChangeText={(next) => {
+                setSearch(next);
+                setSearchError("");
+                if (!next.trim() && keyword) setKeyword("");
+              }}
+              onSubmitEditing={runSearch}
+              accessibilityLabel={resource === "issues" ? "搜索 ISSUE" : "过滤 PR"}
+              placeholder={resource === "issues" ? "ISSUE 编号、链接或关键词…" : "PR 编号、链接或标题…"}
+              style={{ flex: 1, minWidth: 150 }}
             />
+            {exactNumber.success ? (
+              <ActionButton theme={theme} small variant="primary" label={`打开 #${exactNumber.data}`} onPress={runSearch} />
+            ) : resourceLink ? (
+              <ActionButton theme={theme} small variant="primary" label={`打开 ${cnbLinkTitle(resourceLink)}`} onPress={runSearch} />
+            ) : resource === "issues" || isUrl ? (
+              <ActionButton theme={theme} small icon="Search" label="搜索" onPress={runSearch} />
+            ) : null}
           </View>
 
           <PullError theme={theme} error={searchError} />
-          <PullError theme={theme} error={listQuery.error?.message} retry={() => { void listQuery.refetch(); }} />
+          <PullError
+            theme={theme}
+            error={retainedPageError ? undefined : listQuery.error?.message}
+            retry={listQuery.isFetching ? undefined : () => { void listQuery.refetch(); }}
+          />
 
-          {listQuery.isFetching && !listQuery.data && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在加载列表…</Text>
-          )}
+          {listQuery.isFetching && !pages ? <SpinnerText theme={theme} text="正在加载列表…" /> : null}
 
-          {listQuery.isSuccess && rows.length === 0 && (
-            <View style={{
-              paddingHorizontal: 14,
-              paddingVertical: 12,
-              borderRadius: 9,
-              borderWidth: 1,
-              borderStyle: "dashed",
-              borderColor: colors.border,
-            }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>当前页没有匹配结果。</Text>
-            </View>
-          )}
+          {listQuery.isSuccess && !listQuery.isFetching && !more && !noProgress && rows.length === 0 ? (
+            <EmptyState
+              theme={theme}
+              icon={resource === "issues" ? "CircleDot" : "GitPullRequest"}
+              title="没有匹配结果"
+              message={resource === "issues" && keyword ? `没有找到包含「${keyword}」的 ISSUE，可调整关键词。` : "可尝试其他关键词或编号。"}
+            />
+          ) : null}
 
-          {rows.length > 0 && (
+          {rows.length > 0 ? (
             <SectionCard theme={theme}>
               {rows.map((item, index) => (
                 <TriageRow
@@ -444,304 +466,138 @@ function RepositoryPanel({ repositoryContext: context, repository, repositoryId,
                   item={item}
                   resource={resource}
                   theme={theme}
-                  compact={layout.compact}
+                  compact={compact}
                   first={index === 0}
-                  onPress={() => setSelected(item.number)}
+                  selected={selected === item.number}
+                  onPress={() => { setSearchError(""); setSelected(item.number); }}
                 />
               ))}
             </SectionCard>
-          )}
+          ) : null}
 
-          {(page > 1 || listQuery.data?.more || rows.length > 0) && (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                第 {page} 页{keyword ? ` · 关键词「${keyword}」` : ""}
-              </Text>
-              {(page > 1 || listQuery.data?.more) && (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <ActionButton
-                    theme={theme}
-                    icon="ChevronLeft"
-                    label="上一页"
-                    disabled={page <= 1}
-                    onPress={() => setPage((value) => Math.max(1, value - 1))}
-                  />
-                  <ActionButton
-                    theme={theme}
-                    label="下一页"
-                    trailingIcon="ChevronRight"
-                    disabled={!listQuery.data?.more}
-                    onPress={() => setPage((value) => value + 1)}
-                  />
-                </View>
-              )}
-            </View>
-          )}
-        </>
-      ) : (
-        <>
-          <View style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            paddingBottom: 10,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-          }}>
-            <ActionButton theme={theme} icon="ChevronLeft" label="返回列表" onPress={() => setSelected(null)} />
-            <StatusPill theme={theme} label={`${resource === "pulls" ? "PR" : "ISSUE"} #${selected}`} tone="muted" />
-          </View>
-
-          {detail.isFetching && resource === "issues" && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在加载 ISSUE 详情…</Text>
-          )}
-          <PullError
-            theme={theme}
-            error={resource === "issues" ? detail.error?.message : undefined}
-            retry={() => { void detail.refetch(); }}
-          />
-          {detail.isSuccess && resource === "issues" && (
-            <ItemDetail
-              key={selected}
-              {...props}
-              repositoryContext={context}
-              repositoryId={repositoryId}
-              item={detail.data}
+          {searchingPulls ? <SpinnerText theme={theme} text={`正在搜索后续 PR · 已检查 ${pageCount} 页…`} /> : null}
+          {retainedPageError && listQuery.isFetchingNextPage ? (
+            <SpinnerText theme={theme} text={`正在重试第 ${pageCount + 1} 页…`} />
+          ) : retainedPageError ? (
+            <PullError
+              theme={theme}
+              error={`加载第 ${pageCount + 1} 页失败：${listQuery.error.message}`}
+              retry={listQuery.isFetching ? undefined : loadMore}
             />
-          )}
-          {resource === "pulls" && (
-            <PullDetail key={selected} {...props} target={{ workspaceId, repository, number: selected }} />
-          )}
-        </>
-      )}
-    </View>
-  );
-}
-
-function ItemDetail({ item, repositoryContext: context, repositoryId, host, workspaceId, navigation, theme }: Panel & {
-  item: Item;
-  repositoryId: string;
-  repositoryContext: Context;
-}) {
-  const run = useRpc(issueAction);
-  const paseo = usePaseo();
-  const cache = useQueryClient();
-  const [externalError, setExternalError] = useState("");
-  const [preparing, setPreparing] = useState(false);
-  const [base, setBase] = useState(context.branch ?? "");
-  const [provider, setProvider] = useState("");
-  const [requestId, setRequestId] = useState(newRequestId);
-
-  const providers = useQuery({
-    queryKey: ["cnb", host.id, "provider-options"],
-    queryFn: () => paseo.providers.snapshot(),
-    enabled: preparing,
-    retry: false,
-  });
-  const options = providers.data?.entries.flatMap((entry) => entry.enabled
-    ? (entry.models ?? []).filter((model) => model.isSelectable !== false).map((model) => ({
-      value: `${entry.provider}/${model.id}`,
-      label: `${entry.label ?? entry.provider} · ${model.label}`,
-    }))
-    : []) ?? [];
-
-  const action = useMutation({
-    mutationFn: (kind: "link" | "unlink" | "start") => {
-      const input = { workspaceId, number: item.number, repositoryId };
-      if (kind === "start") return run({ ...input, action: kind, base, provider, requestId });
-      if (kind === "link") return run({ ...input, action: kind });
-      if (!context.issue) throw new Error("当前工作区的 ISSUE 关联已更新，请刷新后重试");
-      return run({ ...input, action: kind, repositoryId: context.issue.repositoryId });
-    },
-    onSuccess: () => setRequestId(newRequestId()),
-    onSettled: async () => {
-      await cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "detail", "issues", item.number] });
-      await cache.invalidateQueries({ queryKey: ["cnb", host.id, workspaceId, "context"] });
-    },
-  });
-
-  const colors = theme.colors;
-  const linked = item.workspace;
-  const own = linked?.id === workspaceId;
-  const relatedWorkspaces = item.related.filter((candidate) => candidate.id !== item.workspace?.id);
-
-  return (
-    <View style={{ gap: 12 }}>
-      <SectionCard theme={theme} padding={14}>
-        <View style={{ gap: 10 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Icon
-                name="CircleDot"
-                size={15}
-                color={item.state.toLowerCase() === "open" ? colors.statusSuccess : colors.foregroundMuted}
-              />
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontFamily: monoFont }}>
-                #{item.number}
-              </Text>
-              <StatusPill
-                theme={theme}
-                label={localizeState(item.state)}
-                tone={item.state.toLowerCase() === "open" ? "success" : "muted"}
-                dot
-              />
-            </View>
+          ) : null}
+          {noProgress ? (
+            <PullError
+              theme={theme}
+              error={`第 ${pageCount} 页没有返回新条目，已停止继续加载。请刷新后重试。`}
+              retry={listQuery.isFetching ? undefined : () => { void listQuery.refetch(); }}
+            />
+          ) : null}
+          {more && !searchingPulls && !retainedPageError ? (
             <ActionButton
               theme={theme}
-              label="在 CNB 打开"
-              trailingIcon="ExternalLink"
-              onPress={() => {
-                setExternalError("");
-                void openExternalUrl(item.url).catch((error: unknown) => setExternalError(
-                  error instanceof Error ? error.message : String(error),
-                ));
-              }}
+              small
+              label={listQuery.isFetchingNextPage ? "正在加载更多…" : "加载更多"}
+              disabled={listQuery.isFetching}
+              onPress={loadMore}
             />
-          </View>
+          ) : null}
+        </>
+      ) : null}
 
-          <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 16.5, lineHeight: 23 }}>
-            {item.title}
-          </Text>
+      {tab === "activity" ? (
+        <>
+          {tabs}
+          <ActivityPanel
+            repository={repository}
+            host={host}
+            workspaceId={workspaceId}
+            theme={theme}
+            navigation={navigation}
+            projectId={context.projectId}
+            repositoryId={repositoryId}
+            share={context.shareUrl}
+            canShare={canShare}
+          />
+        </>
+      ) : null}
+    </>
+  );
 
+  // Keep the list and the PR creation form mounted while a detail covers the panel.
+  return (
+    <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
+      <ScrollView style={{ flex: 1, display: selected === null ? "flex" : "none" }} contentContainerStyle={contentStyle}>
+        {listContent}
+      </ScrollView>
+      {selected !== null ? (
+        <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 }}>
           <View style={{
-            paddingHorizontal: 12,
-            paddingVertical: 10,
-            borderRadius: 8,
-            backgroundColor: colors.surface1,
-            borderWidth: 1,
-            borderColor: colors.border,
+            flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8,
+            paddingHorizontal: contentStyle.padding, paddingVertical: 8,
+            borderBottomWidth: 1, borderBottomColor: colors.border,
           }}>
-            {item.body ? <Markdown>{item.body}</Markdown> : (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>暂无正文</Text>
-            )}
+            <ActionButton theme={theme} small icon="ChevronLeft" label="返回列表" onPress={() => setSelected(null)} />
+            <StatusPill theme={theme} label={`${tab === "issues" ? "ISSUE" : "PR"} #${selected}`} tone="muted" />
           </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            {linked && (
-              <ActionButton
-                theme={theme}
-                icon="FolderGit2"
-                label={navigation ? `打开工作区 · ${linked.title}` : `已关联 · ${linked.title}`}
-                trailingIcon={navigation ? "ChevronRight" : undefined}
-                disabled={!navigation}
-                onPress={() => navigation?.openWorkspace({ workspaceId: linked.id })}
-              />
-            )}
-            {!linked && !context.issue && (
-              <ActionButton
-                theme={theme}
-                icon="Link"
-                label="关联到当前工作区"
-                disabled={action.isPending}
-                onPress={() => action.mutate("link")}
-              />
-            )}
-            {own && (
-              <ActionButton
-                theme={theme}
-                variant="danger"
-                icon="Unlink"
-                label="解除关联"
-                disabled={action.isPending}
-                onPress={() => action.mutate("unlink")}
-              />
-            )}
-            {(!linked || action.error || (own && context.issue?.branch)) && !preparing && (
-              <ActionButton
-                theme={theme}
-                variant="primary"
-                icon="Play"
-                label="从 ISSUE 开工"
-                disabled={!context.branches.length || action.isPending}
-                onPress={() => setPreparing(true)}
-              />
-            )}
-            {action.data?.agentId && (
-              <ActionButton
-                theme={theme}
-                variant="primary"
-                icon="Bot"
-                label={navigation ? "打开 Agent" : "已关联 Agent"}
-                trailingIcon={navigation ? "ChevronRight" : undefined}
-                disabled={!navigation}
-                onPress={() => {
-                  if (action.data?.agentId) navigation?.openAgent({ agentId: action.data.agentId });
-                }}
-              />
-            )}
-          </View>
-
-          {relatedWorkspaces.length > 0 && (
-            <View style={{ gap: 6, paddingTop: 2 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>动态关联的工作区</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {relatedWorkspaces.map((candidate) => (
-                  <ActionButton
-                    key={candidate.id}
+          <ScrollView key={`${tab}:${selected}`} style={{ flex: 1 }} contentContainerStyle={contentStyle}>
+            {tab === "issues" ? (
+              <>
+                {detail.isFetching && !detail.data ? <SpinnerText theme={theme} text="正在加载 ISSUE 详情…" /> : null}
+                <PullError theme={theme} error={detail.error?.message} retry={() => { void detail.refetch(); }} />
+                {detail.isSuccess ? (
+                  <IssueDetail
+                    key={`${repositoryId}:${selected}`}
                     theme={theme}
-                    icon="FolderGit2"
-                    label={candidate.title}
-                    trailingIcon="ChevronRight"
-                    disabled={!navigation}
-                    onPress={() => navigation?.openWorkspace({ workspaceId: candidate.id })}
+                    hostId={host.id}
+                    meta={items.get(selected)}
+                    issue={{
+                      number: detail.data.number,
+                      title: detail.data.title,
+                      state: detail.data.state,
+                      url: detail.data.url,
+                      body: detail.data.body,
+                      author: detail.data.author,
+                      updatedAt: detail.data.updatedAt,
+                      labels: detail.data.labels,
+                      commentCount: detail.data.commentCount,
+                      workspace: detail.data.workspace,
+                      related: detail.data.related,
+                      branches: context.branches,
+                      base: context.branch && context.branches.includes(context.branch) ? context.branch : null,
+                      workspaceError: null,
+                    }}
+                    context={{
+                      projectId: context.projectId,
+                      repository,
+                      repositoryId,
+                      commentScope: { scope: "workspace", workspaceId },
+                      canUnlink: detail.data.workspace?.id === workspaceId,
+                      currentWorkspace: {
+                        workspaceId,
+                        branch: context.branch,
+                        issueBranch: context.issue?.branch,
+                        canLink: !context.issue,
+                        linkBlockedReason: context.issue
+                          ? `当前工作区已关联 ISSUE #${context.issue.number}，请先解除旧关联`
+                          : undefined,
+                      },
+                    }}
+                    navigation={navigation}
+                    onChanged={refreshAfterIssueAction}
                   />
-                ))}
-              </View>
-            </View>
-          )}
-        </View>
-      </SectionCard>
-
-      <PullError theme={theme} error={externalError} />
-
-      {preparing && (
-        <SectionCard theme={theme} padding={12}>
-          <View style={{ gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                创建独立工作区并启动 Agent
-              </Text>
-              <ActionButton theme={theme} icon="X" label="收起" disabled={action.isPending} onPress={() => setPreparing(false)} />
-            </View>
-            <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
-              <SettingsSelect
-                label="基准分支"
-                value={base}
-                onValueChange={(next) => {
-                  setBase(next);
-                  setRequestId(newRequestId());
-                }}
-                disabled={action.isPending}
-                options={[{ value: "", label: "选择分支" }, ...context.branches.map((branch) => ({ value: branch, label: branch }))]}
+                ) : null}
+              </>
+            ) : (
+              <PullDetail
+                key={`${repositoryId}:${selected}`}
+                {...props}
+                target={{ workspaceId, repository, repositoryId, number: number.parse(selected) }}
+                {...review}
               />
-              <SettingsSelect
-                label="Agent 模型"
-                value={provider}
-                onValueChange={setProvider}
-                options={[{ value: "", label: providers.isFetching ? "正在读取模型" : "选择模型" }, ...options]}
-                disabled={providers.isFetching || action.isPending}
-              />
-            </View>
-            <PullError theme={theme} error={providers.error?.message} retry={() => { void providers.refetch(); }} />
-            {providers.isSuccess && options.length === 0 && (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>当前 daemon 没有可用的 Agent 模型。</Text>
             )}
-            <View style={{ alignSelf: "flex-end" }}>
-              <ActionButton
-                theme={theme}
-                variant="primary"
-                icon="Play"
-                label={action.isPending ? "正在启动" : action.error ? "重试启动" : "确认启动 Agent"}
-                disabled={!base || !provider || action.isPending || Boolean(action.data?.agentId)}
-                onPress={() => action.mutate("start")}
-              />
-            </View>
-          </View>
-        </SectionCard>
-      )}
-
-      <PullError theme={theme} error={action.error?.message} />
+          </ScrollView>
+        </View>
+      ) : null}
     </View>
   );
 }

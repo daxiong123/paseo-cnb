@@ -1,20 +1,44 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { registerChatLinks } from "./client/chat-links";
+import { LinkProvider } from "./client/cnb-links";
+import { CnbLinkScreen } from "./client/link-screen";
+import { cnbLink, cnbLinkTitle } from "./shared/links";
 import { CnbWorkspacePanel } from "./client/workspace";
 import { CnbInboxEntry, CnbInboxScreen } from "./client/pull-inbox";
 import { ConnectionSettings } from "./client/settings";
-import { autoSync, cnbIssues } from "./shared/cnb";
+import { registerIssuePicker } from "./client/issue-picker";
+import { registerNewWorkspaceIssue } from "./client/new-workspace";
+import { autoSync } from "./shared/cnb";
 
 export default function contribute(client: PluginClientContext) {
+  const openScreen: PluginClientContext["openScreen"] = (input) => client.openScreen(input);
   client.addSettingsScreen({ id: "connection", title: "CNB 连接", icon: "KeyRound", Component: ConnectionSettings });
   client.addWorkspacePanel({
     id: "cnb",
     title: "CNB",
     icon: "GitPullRequest",
     locations: ["workspace", "explorer"],
-    Component: CnbWorkspacePanel,
+    Component: (props) => (
+      <LinkProvider openScreen={openScreen} workspaceId={props.workspaceId}><CnbWorkspacePanel {...props} /></LinkProvider>
+    ),
   });
-  client.addAttachmentSource(cnbIssues);
-  client.addScreen({ id: "inbox", title: "CNB 待办", Component: CnbInboxScreen });
+  registerIssuePicker(client);
+  registerNewWorkspaceIssue(client);
+  client.addScreen({
+    id: "inbox", title: "CNB 待办",
+    Component: (props) => <LinkProvider openScreen={openScreen}><CnbInboxScreen {...props} /></LinkProvider>,
+  });
+  client.addScreen({
+    id: "detail",
+    title: (params) => {
+      const link = cnbLink.safeParse(params);
+      return link.success ? `CNB ${cnbLinkTitle(link.data)}` : "CNB 链接";
+    },
+    Component: (props) => (
+      <LinkProvider openScreen={openScreen} workspaceId={props.params.workspaceId}><CnbLinkScreen {...props} /></LinkProvider>
+    ),
+  });
+  registerChatLinks(client);
   client.addSidebarHeaderItem({ id: "inbox", title: "CNB 待办", Component: CnbInboxEntry });
   let polling = false;
   async function poll() {

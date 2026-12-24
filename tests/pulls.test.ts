@@ -8,8 +8,8 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { RpcOutput } from "@getpaseo/plugin";
 import { issueKey } from "../shared/cnb.ts";
 import {
-  createPull, currentPull, diffLines, openPullWorktree, pullChecks, pullDraft, pullFeedback,
-  pullFile, pullInbox, pullKey, pullOverview, pullReview, requestNpc,
+  createPull, currentPull, diffLines, openPullWorktree, pullBuilds, pullChecks, pullDraft, pullFeedback,
+  pullFile, pullFiles, pullInbox, pullKey, pullOverview, pullReview, pullStages, requestNpc,
 } from "../shared/pulls.ts";
 import { cnb } from "../server/cnb.ts";
 import { registerPulls } from "../server/pulls.ts";
@@ -57,7 +57,7 @@ test("pullChecks and failureBuilds accept CNB empty commit-statuses and hasMore 
     return Response.json({ message: "unexpected" }, { status: 500 });
   });
 
-  assert.deepEqual(await client.pullChecks(repo, "76", head), { state: "", checks: [] });
+  assert.deepEqual(await client.pullChecks(repo, "76"), { sha: null, state: "", checks: [] });
   assert.deepEqual(await client.failureBuilds(repo, head), { builds: [], moreBuilds: false });
 
   buildPayload = {
@@ -71,10 +71,10 @@ test("pullChecks and failureBuilds accept CNB empty commit-statuses and hasMore 
   });
 
   statusPayload = { sha: "", state: "failure", statuses: [{ context: "ci", state: "failure" }] };
-  await assert.rejects(client.pullChecks(repo, "76", head), /sha/);
+  await assert.rejects(client.pullChecks(repo, "76"), /sha/);
 
   statusPayload = { sha: "b".repeat(40), state: "success", statuses: [] };
-  await assert.rejects(client.pullChecks(repo, "76", head), /已变化/);
+  assert.deepEqual(await client.pullChecks(repo, "76"), { sha: "b".repeat(40), state: "success", checks: [] });
 });
 
 test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox", async () => {
@@ -126,6 +126,7 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     let npcComment: { id: string; body: string; author: { username: string } } | null = null;
     let reviewBody: string | null = null;
     let stagesAvailable = true;
+    let reportedSha = head;
     let reviewKey = "";
     let reviewWorkspace: Workspace | null = null;
     let baseUpdates = 0;
@@ -211,12 +212,23 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
         return Response.json(pr);
       }
       if (path === "pulls/71/commit-statuses") return Response.json({
-        sha: head, state: "failure", statuses: [{ context: "Unit tests", state: "failure", description: "one test failed" }],
+        sha: reportedSha, state: "failure", statuses: [{ context: "Unit tests", state: "failure", description: "one test failed" }],
       });
+      if (path === `git/commits/${reportedSha}`) return Response.json({ sha: reportedSha, parents: [{ sha: base }, { sha: head }] });
+      if (path === `git/commit-statuses/${head}`) return Response.json([
+        { context: "Unit tests", state: "failure", description: "source failure" },
+      ]);
       if (path === "build/logs") {
         assert.equal(url.searchParams.get("sha"), head);
+        const sn = url.searchParams.get("sn");
+        const page = url.searchParams.get("page");
+        const ids = Array.from({ length: 21 }, (_, i) => "cnb-" + (103 + i));
+        const resolved = sn ? [sn === "cnb-mismatch" ? "cnb-123" : sn] : page === "2" ? ids.slice(20) : ids.slice(0, 20);
         return stagesAvailable ? Response.json({
-          total: 1, data: [{ sn: "cnb-123", sha: head, slug: repo.path, status: "error", event: "pull_request" }],
+          total: sn ? 1 : 21,
+          data: resolved.map((id) => ({
+            sn: id, sha: head, slug: repo.path, status: id === "cnb-passed" ? "success" : "error", event: "pull_request",
+          })),
         }) : Response.json({}, { status: 403 });
       }
       if (path === "build/status/cnb-123") return Response.json({
@@ -343,7 +355,17 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     assert.equal((await rpc(currentPull, currentTarget)).pulls[0].number, "71");
     assert.equal(detailReads, 0);
     const target = { ...snapshot, workspaceId: main.id };
-    const overview = await rpc(pullOverview, target);
+    const changedRepo = { ...target, repositoryId: "previous-owner" };
+    const changedAccount = { ...target, repositoryId: repo.id, username: "previous-user" };
+    for (const [changed, reason] of [[changedRepo, /仓库配对已变化/], [changedAccount, /账号已变化/]] as const) {
+      await assert.rejects(rpc(pullOverview, changed), reason);
+      await assert.rejects(rpc(pullFiles, changed), reason);
+      await assert.rejects(rpc(pullReview, {
+        ...changed, requestId: "request-stale-review", event: "approve", body: "", comments: [],
+      }), reason);
+    }
+    assert.equal(detailReads, 0);
+    const overview = await rpc(pullOverview, { ...target, username: author.username, repositoryId: repo.id });
     assert.equal(overview.body, "See issue #42");
     assert.deepEqual(overview.workspaces, [
       { id: "source", title: workspace.title }, { id: "other-linked", title: "Related by activity" },
@@ -369,7 +391,26 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     await assert.rejects(rpc(openPullWorktree, target), /提交/);
     assert.equal(git(reviewPath, "rev-parse", "HEAD"), localHead);
     assert.equal(baseUpdates, 2);
-    assert.equal((await rpc(pullChecks, snapshot)).builds[0].id, "cnb-123");
+    const firstPage = await rpc(pullChecks, snapshot);
+    assert.equal(firstPage.builds.length, 20);
+    assert.equal(firstPage.moreBuilds, true);
+    const lastPage = await rpc(pullBuilds, { ...snapshot, page: 2, username: author.username });
+    assert.equal(lastPage.moreBuilds, false);
+    assert.deepEqual(lastPage.builds.map(({ id }) => id), ["cnb-123"]);
+    assert.equal((await rpc(pullStages, { ...snapshot, build: "cnb-123" }))[0].id, "step-01");
+    for (const build of ["cnb-mismatch", "cnb-passed"]) {
+      await assert.rejects(rpc(pullStages, { ...snapshot, build }), /不在当前提交的失败构建/);
+    }
+    const check = { ...snapshot, kind: "check" as const, index: 0, name: "Unit tests" };
+    assert.match((await rpc(pullDraft, check)).text, /one test failed/);
+    reportedSha = "c".repeat(40);
+    const mergeCheck = { ...check, checkSha: reportedSha };
+    const mergeDraft = await rpc(pullDraft, mergeCheck);
+    assert.ok(mergeDraft.text.includes(reportedSha));
+    assert.match(mergeDraft.text, /one test failed/);
+    assert.match((await rpc(pullDraft, { ...check, checkSha: head })).text, /source failure/);
+    reportedSha = head;
+    await assert.rejects(rpc(pullDraft, mergeCheck), /检查结果已变化/);
     const failure = { ...target, kind: "stage" as const, build: "cnb-123", pipeline: "pipe-01", stage: "step-01" };
     await assert.rejects(rpc(pullDraft, { ...failure, stage: "different-stage" }), /不在当前构建/);
     const draft = await rpc(pullDraft, failure);

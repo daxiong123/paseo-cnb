@@ -1,26 +1,38 @@
-import { useState } from "react";
+import { CnbMarkdown } from "./cnb-links";
+import { useEffect, useId, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { openExternalUrl, useComposers, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { copyText, Icon, Markdown, SettingsSelect } from "@getpaseo/plugin/client/ui";
-import { failed, openPullWorktree, pullChecks, pullDraft, pullFeedback, pullOverview, pullStages, requestNpc } from "../shared/pulls";
-import { localizeState, tintColor } from "./inbox-helpers";
-import { ActionButton, monoFont, PullError, PullInput, SectionCard, SegmentedTabs, StatusPill, type Theme } from "./pull-ui";
-import { PullReview } from "./pull-review";
+import { useComposers, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { copyText, Icon, Modal, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { failed, openPullWorktree, pullBuilds, pullChecks, pullDraft, pullFeedback, pullOverview, pullStages, requestNpc } from "../shared/pulls";
+import { canRetainPages, localizeState, tintColor } from "./inbox-helpers";
+import {
+  ActionButton, Avatar, BranchChip, DetailHeading, FieldLabel, IconButton, monoFont, Notice, PullError, PullInput, SectionCard, SegmentedTabs,
+  SpinnerText, StatusPill, type Theme,
+} from "./pull-ui";
+import { usePageRequest } from "./settings";
+import { PullReview, type ReviewDraft } from "./pull-review";
 
 type Target = RpcInput<typeof pullOverview>;
 type Snapshot = RpcInput<typeof pullChecks>;
 type Pull = RpcOutput<typeof pullOverview>;
 type Draft = RpcOutput<typeof pullDraft>;
 type DraftInput = RpcInput<typeof pullDraft>;
-type PageProps = { theme: Theme; snapshot: Snapshot; queryKey: readonly unknown[]; prepare(input: DraftInput): void };
+type PageProps = {
+  theme: Theme;
+  snapshot: Snapshot;
+  queryKey: readonly unknown[];
+  prepare(input: DraftInput): void;
+  resetDraft(): void;
+};
 
 const tabs = [
-  { value: "checks", label: "检查" },
-  { value: "feedback", label: "反馈" },
-  { value: "files", label: "文件与评审" },
-  { value: "actions", label: "操作" },
+  { value: "overview", label: "概览", icon: "Info" },
+  { value: "files", label: "文件与评审", icon: "FileText" },
+  { value: "checks", label: "检查", icon: "CheckCircle2" },
+  { value: "feedback", label: "反馈", icon: "MessageSquare" },
+  { value: "actions", label: "操作", icon: "Settings" },
 ] as const;
 
 const blockers: Record<string, string> = {
@@ -60,6 +72,7 @@ function checkStateTone(state: string): "success" | "danger" | "warning" | "mute
 function localizeCheckState(state: string): string {
   const s = state.toLowerCase();
   if (!s) return "暂无";
+  if (s === "unknown") return "未知";
   if (s === "success" || s === "passed") return "通过";
   if (s === "pending" || s === "running") return "进行中";
   if (s === "failure" || s === "failed" || s === "error") return "失败";
@@ -68,67 +81,93 @@ function localizeCheckState(state: string): string {
   return state;
 }
 
-export function PullDetail({ target, host, theme, navigation }: PluginSurfaceProps & { target: Target }) {
-  const [tab, setTab] = useState<Tab>("checks");
+export function useReviewDrafts() {
+  const [drafts, setDrafts] = useState<Record<string, ReviewDraft>>({});
+  function onDraftChange(key: string, draft: ReviewDraft | null) {
+    setDrafts((current) => {
+      const next = { ...current };
+      if (draft) next[key] = draft;
+      else delete next[key];
+      return next;
+    });
+  }
+  return { drafts, onDraftChange };
+}
+
+export function PullDetail({ target: destination, host, theme, navigation, layout, drafts, onDraftChange }: PluginSurfaceProps & {
+  target: Target & { repositoryId: string };
+} & ReturnType<typeof useReviewDrafts>) {
+  const { username, request } = usePageRequest();
+  const target = { ...destination, username };
+  const [tab, setTab] = useState<Tab>("overview");
   const get = useRpc(pullOverview);
   const cache = useQueryClient();
-  const key = ["cnb", host.id, target.workspaceId, "pull", target.repository, target.number] as const;
+  const key = ["cnb", host.id, target.workspaceId, "pull", target.repository, target.number, target.repositoryId, username] as const;
+  const draftKey = JSON.stringify(key);
   const query = useQuery({
     queryKey: key,
-    queryFn: () => get(target),
+    queryFn: () => request(() => get(target)),
     retry: false,
     refetchInterval: (query) => query.state.data?.state === "open" ? 30_000 : false,
   });
-  const pr = query.data;
+  const pr = query.isSuccess ? query.data : undefined;
   async function refresh() {
     await cache.invalidateQueries({ queryKey: key });
     await cache.invalidateQueries({ queryKey: ["cnb", host.id, target.workspaceId, "current-pull"] });
+    await cache.invalidateQueries({ queryKey: ["cnb", host.id, "inbox"] });
   }
+  const colors = theme.colors;
   return (
     <View style={{ gap: 12 }}>
-      {!pr && (
+      {!pr ? (
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-            {query.isFetching ? `正在读取 PR #${target.number}…` : `CNB PR #${target.number}`}
-          </Text>
+          <SpinnerText theme={theme} text={query.isFetching ? `正在读取 PR #${target.number}…` : `CNB PR #${target.number}`} />
           <ActionButton
             theme={theme}
+            small
             icon="RefreshCw"
             label={query.isFetching ? "读取中" : "刷新"}
             disabled={query.isFetching}
-            onPress={() => { void cache.invalidateQueries({ queryKey: key }); }}
+            onPress={() => { void query.refetch(); }}
           />
         </View>
-      )}
+      ) : null}
       <PullError theme={theme} error={query.error?.message} retry={() => { void query.refetch(); }} />
-      {pr && (
+      {pr ? (
         <>
-          {query.isSuccess && (
-            <PullRevision
-              key={`${pr.head.sha}:${pr.base.sha}`}
-              pr={pr}
-              target={target}
-              theme={theme}
-              navigation={navigation}
-              queryKey={key}
-              refresh={refresh}
-              fetching={query.isFetching}
-              onRefresh={() => { void cache.invalidateQueries({ queryKey: key }); }}
-              tab={tab}
-              setTab={setTab}
-            />
-          )}
+          <PullRevision
+            key={JSON.stringify([...key, pr.head.sha, pr.base.sha])}
+            pr={pr}
+            target={target}
+            theme={theme}
+            navigation={navigation}
+            queryKey={key}
+            refresh={refresh}
+            fetching={query.isFetching}
+            onRefresh={() => { void cache.invalidateQueries({ queryKey: key }); }}
+            tab={tab}
+            setTab={setTab}
+          />
           <PullReview
-            key={JSON.stringify(key)}
+            key={draftKey}
             snapshot={{ ...target, head: pr.head.sha, base: pr.base.sha }}
             queryKey={[...key, pr.head.sha, pr.base.sha]}
             theme={theme}
             isOpen={pr.state === "open"}
             visible={tab === "files" && query.isSuccess}
+            compact={layout.compact}
             refresh={refresh}
+            draft={drafts[draftKey]}
+            onDraftChange={(draft) => onDraftChange(draftKey, draft)}
           />
         </>
-      )}
+      ) : null}
+      {pr && query.isFetching ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name="RefreshCw" size={12} color={colors.foregroundMuted} />
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>正在刷新 PR 详情…</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -147,11 +186,13 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
   tab: Tab;
   setTab(tab: Tab): void;
 }) {
-  const [externalError, setExternalError] = useState("");
   const getDraft = useRpc(pullDraft);
   const draft = useMutation({ mutationFn: getDraft });
   const snapshot = { ...target, head: pr.head.sha, base: pr.base.sha };
-  const props = { snapshot, theme, queryKey: [...queryKey, pr.head.sha, pr.base.sha], prepare: draft.mutate };
+  const props = {
+    snapshot, theme, queryKey: [...queryKey, pr.head.sha, pr.base.sha],
+    prepare: draft.mutate, resetDraft: draft.reset,
+  };
   const colors = theme.colors;
   const blocked = pr.blockedOn && (blockers[pr.blockedOn] ?? pr.blockedOn);
   const stateTone = pr.state === "open" ? "success" : pr.state === "merged" ? "accent" : "muted";
@@ -159,76 +200,24 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
     ? `${pr.head.branch} → ${pr.base.branch}`
     : `${pr.head.path}:${pr.head.branch} → ${pr.base.branch}`;
   const linkedWorkspaces = pr.workspaces.filter((workspace) => workspace.id !== target.workspaceId);
+  const draftOpen = draft.isPending || draft.isError || draft.isSuccess;
+  function retryDraft() {
+    const input = draft.variables;
+    if (input) draft.mutate(input);
+  }
 
   return (
     <View style={{ gap: 12 }}>
-      {/* PR Overview Header Card */}
       <SectionCard theme={theme} padding={14}>
         <View style={{ gap: 10 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Icon
-                name="GitPullRequest"
-                size={15}
-                color={pr.draft ? colors.foregroundMuted : pr.state === "open" ? colors.statusSuccess : colors.accent}
-              />
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontFamily: monoFont }}>
-                #{pr.number}
-              </Text>
-              <StatusPill theme={theme} label={localizeState(pr.state)} tone={stateTone} dot />
-              {pr.draft && <StatusPill theme={theme} label="草稿" tone="muted" />}
-              {pr.state === "open" && !blocked && pr.mergeableState ? (
-                <StatusPill
-                  theme={theme}
-                  label={mergeableLabels[pr.mergeableState] ?? pr.mergeableState}
-                  tone={pr.mergeableState === "mergeable" ? "success" : pr.mergeableState === "conflict" ? "danger" : "muted"}
-                />
-              ) : null}
-            </View>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <ActionButton
-                theme={theme}
-                label="CNB"
-                trailingIcon="ExternalLink"
-                onPress={() => {
-                  setExternalError("");
-                  void openExternalUrl(pr.url).catch((error: unknown) => setExternalError(
-                    error instanceof Error ? error.message : String(error),
-                  ));
-                }}
-              />
-              <ActionButton
-                theme={theme}
-                icon="RefreshCw"
-                label={fetching ? "读取中" : "刷新"}
-                disabled={fetching}
-                onPress={onRefresh}
-              />
-            </View>
-          </View>
-
-          <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 16.5, lineHeight: 23 }}>
-            {pr.title}
-          </Text>
-
+          <DetailHeading theme={theme} item={pr}>
+            <IconButton theme={theme} icon="RefreshCw" label={fetching ? "读取中" : "刷新"}
+              disabled={fetching} onPress={onRefresh} />
+          </DetailHeading>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-            <View style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 8,
-              paddingVertical: 3,
-              borderRadius: 6,
-              backgroundColor: colors.surface1,
-              borderWidth: 1,
-              borderColor: colors.border,
-              maxWidth: "100%",
-            }}>
-              <Icon name="GitBranch" size={12} color={colors.foregroundMuted} />
-              <Text selectable numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontFamily: monoFont, flexShrink: 1 }}>
-                {branchLabel}
-              </Text>
-            </View>
+            <StatusPill theme={theme} label={localizeState(pr.state)} tone={stateTone} dot />
+            {pr.draft ? <StatusPill theme={theme} label="草稿" tone="muted" /> : null}
+            <BranchChip theme={theme} label={branchLabel} maxWidth={280} />
             <View style={{
               paddingHorizontal: 7,
               paddingVertical: 3,
@@ -242,26 +231,99 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
               </Text>
             </View>
           </View>
+        </View>
+      </SectionCard>
 
-          {pr.state === "open" && blocked ? (
-            <View style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 7,
-              paddingHorizontal: 10,
-              paddingVertical: 8,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: tintColor(colors.statusWarning, 0.3) ?? colors.statusWarning,
-              backgroundColor: tintColor(colors.statusWarning, 0.09) ?? colors.surface1,
-            }}>
-              <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-              <Text style={{ color: colors.foreground, fontSize: 12.5, flex: 1 }}>
-                合并受阻 · {blocked}
-              </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <SegmentedTabs theme={theme} value={tab} options={tabs} onChange={(next) => { setTab(next); draft.reset(); }} />
+      </View>
+
+      {tab === "overview" ? (
+        <Overview
+          pr={pr}
+          theme={theme}
+          navigation={navigation}
+          blocked={blocked}
+          linkedWorkspaces={linkedWorkspaces}
+        />
+      ) : null}
+      {tab === "checks" ? <Checks {...props} draftInput={draft.variables} /> : null}
+      {tab === "feedback" ? <Feedback {...props} /> : null}
+      {tab === "actions" ? (
+        <PullActions
+          snapshot={snapshot}
+          pr={pr}
+          theme={theme}
+          navigation={navigation}
+          refresh={refresh}
+          showFeedback={() => setTab("feedback")}
+        />
+      ) : null}
+
+      <Modal
+        title="Agent 草稿预览"
+        open={draftOpen}
+        onOpenChange={(open) => {
+          if (!open) draft.reset();
+        }}
+      >
+        <Modal.Content scrollable contentContainerStyle={{ gap: 10 }}>
+          {draft.isPending ? (
+            <>
+              <SpinnerText theme={theme} text="正在准备 Agent 草稿…" />
+              <ActionButton theme={theme} small subtle label="返回原页" onPress={draft.reset} />
+            </>
+          ) : null}
+          {draft.isError ? (
+            <View style={{ gap: 10 }}>
+              <PullError theme={theme} error={draft.error?.message} retry={draft.variables ? retryDraft : undefined} />
+              <ActionButton theme={theme} small subtle label="返回原页" onPress={() => draft.reset()} />
             </View>
           ) : null}
+          {draft.isSuccess && draft.data ? (
+            <DraftPreview key={draft.submittedAt} theme={theme} draft={draft.data} onDone={draft.reset} />
+          ) : null}
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}
 
+function Overview({ pr, theme, navigation, blocked, linkedWorkspaces }: {
+  pr: Pull;
+  theme: Theme;
+  navigation: PluginSurfaceProps["navigation"];
+  blocked?: string;
+  linkedWorkspaces: Pull["workspaces"];
+}) {
+  const colors = theme.colors;
+  const mergeableLabel = mergeableLabels[pr.mergeableState] ?? pr.mergeableState;
+  return (
+    <View style={{ gap: 12 }}>
+      <SectionCard theme={theme} padding={14}>
+        <View style={{ gap: 10 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>合并条件</Text>
+          {pr.state === "open" && blocked ? (
+            <Notice theme={theme} tone="warning" message={`合并受阻 · ${blocked}`} />
+          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            {pr.mergeableState ? (
+              <StatusPill
+                theme={theme}
+                label={mergeableLabel}
+                tone={pr.mergeableState === "mergeable" ? "success" : pr.mergeableState === "conflict" ? "danger" : "muted"}
+              />
+            ) : null}
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+              合并前请在 CNB 核对最新提交与分支保护规则，最终合并在 CNB 原页完成。
+            </Text>
+          </View>
+        </View>
+      </SectionCard>
+
+      <SectionCard theme={theme} padding={14}>
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>变更说明</Text>
           {pr.body.trim() ? (
             <View style={{
               paddingHorizontal: 12,
@@ -271,11 +333,27 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
               borderWidth: 1,
               borderColor: colors.border,
             }}>
-              <Markdown>{pr.body}</Markdown>
+              <CnbMarkdown theme={theme}>{pr.body}</CnbMarkdown>
             </View>
-          ) : null}
+          ) : (
+            <View style={{
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              borderRadius: 9,
+              borderWidth: 1,
+              borderStyle: "dashed",
+              borderColor: colors.border,
+            }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>暂无描述</Text>
+            </View>
+          )}
+        </View>
+      </SectionCard>
 
-          {linkedWorkspaces.length > 0 && (
+      <SectionCard theme={theme} padding={14}>
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>关联工作区</Text>
+          {linkedWorkspaces.length > 0 ? (
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
               {linkedWorkspaces.map(({ id, title }) => (
                 <Pressable
@@ -303,194 +381,270 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
                 </Pressable>
               ))}
             </View>
+          ) : (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>暂无其他关联工作区</Text>
           )}
         </View>
       </SectionCard>
-
-      <PullError theme={theme} error={externalError} />
-
-      {/* Segmented PR Section Tabs */}
-      <SegmentedTabs
-        theme={theme}
-        value={tab}
-        options={tabs}
-        onChange={(next) => { setTab(next); draft.reset(); }}
-      />
-
-      {tab === "checks" && <Checks {...props} />}
-      {tab === "feedback" && <Feedback {...props} />}
-      {tab === "actions" && (
-        <PullActions
-          snapshot={snapshot}
-          pr={pr}
-          theme={theme}
-          navigation={navigation}
-          refresh={refresh}
-          showFeedback={() => setTab("feedback")}
-        />
-      )}
-
-      {draft.isPending && (
-        <View style={{
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-          borderRadius: 8,
-          backgroundColor: colors.surface1,
-          borderWidth: 1,
-          borderColor: colors.border,
-        }}>
-          <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>
-            正在准备 Agent 草稿…
-          </Text>
-        </View>
-      )}
-      <PullError theme={theme} error={draft.error?.message} />
-      {draft.data && <DraftPreview key={draft.submittedAt} theme={theme} draft={draft.data} onDone={draft.reset} />}
     </View>
   );
 }
 
-function Checks({ theme, snapshot, queryKey, prepare }: PageProps) {
+type CheckResults = RpcOutput<typeof pullChecks>;
+
+function CheckGroup({ theme, snapshot, prepare, data, refreshing }: Pick<PageProps, "theme" | "snapshot" | "prepare"> & {
+  data: CheckResults | NonNullable<CheckResults["merge"]>;
+  refreshing: boolean;
+}) {
+  const colors = theme.colors;
+  const merge = "sha" in data;
+  const historical = merge && !data.currentBase;
+  const checkSha = merge ? data.sha : snapshot.head;
+  const title = historical ? "历史合并检查" : merge ? "PR 合并检查" : "源提交检查";
+  return (
+    <View style={{ gap: 7 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>{title}</Text>
+          <StatusPill
+            theme={theme}
+            label={localizeCheckState(data.state)}
+            tone={historical ? "muted" : checkStateTone(data.state)}
+            dot
+          />
+        </View>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+          <Text style={{ fontFamily: monoFont }}>{checkSha.slice(0, 8)}</Text>
+          {data.checks.length ? ` · ${data.checks.length} 项` : ""}
+          {refreshing ? " · 刷新中" : ""}
+        </Text>
+      </View>
+      {historical ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+          这次合并使用了不同的目标提交，结果仅供参考。
+        </Text>
+      ) : null}
+      {data.checks.length > 0 ? (
+        <SectionCard theme={theme}>
+          {data.checks.map((check, index) => {
+            const isFailed = failed(check.state);
+            const tone = checkStateTone(check.state);
+            const iconName = tone === "success" ? "CheckCircle2" : tone === "danger" ? "XCircle" : "Clock";
+            const iconColor = tone === "success"
+              ? colors.statusSuccess
+              : tone === "danger"
+                ? colors.statusDanger
+                : tone === "warning"
+                  ? colors.statusWarning
+                  : colors.foregroundMuted;
+            return (
+              <View
+                key={index}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  paddingHorizontal: 13,
+                  paddingVertical: 10,
+                  borderTopWidth: index === 0 ? 0 : 1,
+                  borderTopColor: colors.border,
+                  flexWrap: "wrap",
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, flex: 1, minWidth: 160 }}>
+                  <View style={{ marginTop: 1 }}>
+                    <Icon name={iconName} size={15} color={iconColor} />
+                  </View>
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                      {check.name}
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                      {localizeCheckState(check.state)}{check.description ? ` · ${check.description}` : ""}
+                    </Text>
+                  </View>
+                </View>
+                {isFailed && !historical ? (
+                  <ActionButton
+                    theme={theme}
+                    small
+                    label="准备修复草稿"
+                    icon="Sparkles"
+                    onPress={() => prepare({ ...snapshot, kind: "check", checkSha, index, name: check.name })}
+                  />
+                ) : null}
+              </View>
+            );
+          })}
+        </SectionCard>
+      ) : !data.state ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>CNB 尚未上报检查。</Text>
+      ) : null}
+    </View>
+  );
+}
+
+function Checks({ theme, snapshot, queryKey, prepare, resetDraft, draftInput }: PageProps & { draftInput?: DraftInput }) {
   const read = useRpc(pullChecks);
-  const getStages = useRpc(pullStages);
-  const [build, setBuild] = useState("");
+  const { username, request } = usePageRequest();
+  const [buildRefresh, setBuildRefresh] = useState(0);
   const query = useQuery({
-    queryKey: [...queryKey, "checks"],
-    queryFn: () => read(snapshot),
+    queryKey: [...queryKey, "checks", username],
+    queryFn: () => request((username) => read({ ...snapshot, username })),
     retry: false,
     refetchInterval: 35_000,
   });
+  const data = query.isSuccess ? query.data : undefined;
+  useEffect(() => {
+    if (!draftInput) return;
+    if (query.error) return resetDraft();
+    if (draftInput.kind === "stage" && data?.buildError) resetDraft();
+    if (draftInput.kind === "check" && data) {
+      const source = !draftInput.checkSha || draftInput.checkSha === snapshot.head;
+      if (source ? data.checkError : data.mergeError) resetDraft();
+    }
+  }, [draftInput, query.error, data, snapshot.head, resetDraft]);
+  const retry = () => { void query.refetch(); };
+  async function refreshBuilds() {
+    const result = await query.refetch({ cancelRefetch: false });
+    if (result.isSuccess && !result.data.buildError) setBuildRefresh((value) => value + 1);
+  }
+  return (
+    <View style={{ gap: 10 }}>
+      {query.isFetching && !data ? <SpinnerText theme={theme} text="正在读取提交检查…" /> : null}
+      <PullError theme={theme} error={query.error?.message} retry={retry} />
+      {data ? (
+        <>
+          {data.checkError ? (
+            <PullError theme={theme} error={`源提交检查读取失败 · ${data.checkError}`} retry={retry} />
+          ) : (
+            <CheckGroup theme={theme} snapshot={snapshot} data={data} prepare={prepare} refreshing={query.isFetching} />
+          )}
+          {data.mergeError ? (
+            <PullError theme={theme} error={`PR 检查读取失败 · ${data.mergeError}`} retry={retry} />
+          ) : null}
+          {data.merge ? (
+            <CheckGroup theme={theme} snapshot={snapshot} data={data.merge} prepare={prepare} refreshing={query.isFetching} />
+          ) : null}
+          {data.buildError ? (
+            <PullError theme={theme} error={`失败构建读取失败 · ${data.buildError}`} retry={retry} />
+          ) : (
+            // A change in the first page invalidates every later offset and its in-flight request.
+            <FailedBuilds
+              key={JSON.stringify([buildRefresh, data.moreBuilds, ...data.builds.map(({ id }) => id)])}
+              theme={theme} snapshot={snapshot} queryKey={queryKey} prepare={prepare} resetDraft={resetDraft}
+              first={data} refreshing={query.isFetching} refresh={refreshBuilds} draftInput={draftInput}
+            />
+          )}
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+type BuildPages = {
+  added: CheckResults["builds"];
+  nextPage: number | null;
+  loading: boolean;
+  error?: string;
+  hidden?: boolean;
+};
+
+function FailedBuilds({ theme, snapshot, queryKey, prepare, resetDraft, first, refreshing, refresh, draftInput }: PageProps & {
+  first: Pick<CheckResults, "builds" | "moreBuilds">;
+  refreshing: boolean;
+  refresh(): Promise<void>;
+  draftInput?: DraftInput;
+}) {
+  const getBuilds = useRpc(pullBuilds);
+  const { request } = usePageRequest();
+  const getStages = useRpc(pullStages);
+  const stageScope = useId();
+  const [selectedBuild, setBuild] = useState("");
+  const [pages, setPages] = useState<BuildPages>({ added: [], nextPage: first.moreBuilds ? 2 : null, loading: false });
+  const currentPages = useRef(pages);
+  const colors = theme.colors;
+  const builds = pages.hidden ? [] : [...new Map([...first.builds, ...pages.added].map((item) => [item.id, item])).values()];
+  const build = builds.some((item) => item.id === selectedBuild) ? selectedBuild : "";
   const stages = useQuery({
-    queryKey: [...queryKey, "stages", build],
-    queryFn: () => getStages({ ...snapshot, build }),
+    queryKey: [...queryKey, "stages", stageScope, build],
+    queryFn: () => request((username) => getStages({ ...snapshot, build, username })),
     enabled: Boolean(build),
     retry: false,
   });
-  const colors = theme.colors;
+  const stageList = build && stages.isSuccess ? stages.data : undefined;
+  useEffect(() => {
+    if (draftInput?.kind === "stage" && (draftInput.build !== build || stages.error)) resetDraft();
+  }, [draftInput, build, stages.error, resetDraft]);
+
+  function updatePages(next: BuildPages) {
+    currentPages.current = next;
+    setPages(next);
+  }
+
+  async function loadMore() {
+    const page = pages.nextPage;
+    if (page === null || pages.loading || currentPages.current !== pages) return;
+    updatePages({ ...pages, loading: true, error: undefined });
+    try {
+      const result = await request((username) => getBuilds({ ...snapshot, page, username }));
+      const known = new Set(builds.map(({ id }) => id));
+      const added = result.builds.filter(({ id }) => {
+        if (known.has(id)) return false;
+        known.add(id);
+        return true;
+      });
+      if (!added.length && (result.moreBuilds || result.builds.length > 0)) {
+        const reason = result.builds.length > 0 ? "重复返回已加载的构建" : "返回空页且仍标记有下一页";
+        updatePages({ ...pages, nextPage: null, error: `失败构建第 ${page} 页${reason}，已停止分页。` });
+        return;
+      }
+      updatePages({ added: [...pages.added, ...added], nextPage: result.moreBuilds ? page + 1 : null, loading: false });
+    } catch (cause) {
+      const failure = cause instanceof Error ? cause : new Error(String(cause));
+      const error = `失败构建第 ${page} 页读取失败 · ${failure.message}`;
+      updatePages(canRetainPages(failure)
+        ? { ...pages, error }
+        : { added: [], nextPage: null, loading: false, error, hidden: true });
+    }
+  }
+
+  const retry = pages.nextPage !== null ? loadMore : refreshing ? undefined : refresh;
   return (
-    <View style={{ gap: 10 }}>
-      {query.isFetching && !query.data && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在读取提交检查…</Text>
-      )}
-      <PullError theme={theme} error={query.error?.message} retry={() => { void query.refetch(); }} />
-      {query.isSuccess && (
+    <>
+      {builds.length > 0 ? (
         <>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>提交检查</Text>
-              <StatusPill
-                theme={theme}
-                label={localizeCheckState(query.data.state)}
-                tone={checkStateTone(query.data.state)}
-                dot
-              />
-            </View>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-              {query.data.checks.length} 项
-            </Text>
+          <FieldLabel theme={theme} label="失败构建" hint="选择构建查看失败的阶段和日志" />
+          <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
+            <SettingsSelect
+              label="失败构建"
+              value={build}
+              onValueChange={setBuild}
+              options={[
+                { label: "选择失败构建查看阶段", value: "" },
+                ...builds.map((item) => ({ value: item.id, label: `${item.title} · ${item.event} · ${item.id}` })),
+              ]}
+            />
           </View>
-
-          {!query.data.checks.length ? (
-            <View style={{
-              paddingHorizontal: 14,
-              paddingVertical: 12,
-              borderRadius: 9,
-              borderWidth: 1,
-              borderStyle: "dashed",
-              borderColor: colors.border,
-            }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>CNB 尚未上报检查。</Text>
-            </View>
-          ) : (
-            <SectionCard theme={theme}>
-              {query.data.checks.map((check, index) => {
-                const isFailed = failed(check.state);
-                const tone = checkStateTone(check.state);
-                const iconName = tone === "success" ? "CheckCircle2" : tone === "danger" ? "XCircle" : "Clock";
-                const iconColor = tone === "success"
-                  ? colors.statusSuccess
-                  : tone === "danger"
-                    ? colors.statusDanger
-                    : tone === "warning"
-                      ? colors.statusWarning
-                      : colors.foregroundMuted;
-                return (
-                  <View
-                    key={index}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      paddingHorizontal: 13,
-                      paddingVertical: 10,
-                      borderTopWidth: index === 0 ? 0 : 1,
-                      borderTopColor: colors.border,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, flex: 1, minWidth: 0 }}>
-                      <View style={{ marginTop: 2 }}>
-                        <Icon name={iconName} size={14} color={iconColor} />
-                      </View>
-                      <View style={{ flex: 1, gap: 2 }}>
-                        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>
-                          {check.name}
-                        </Text>
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                          {localizeCheckState(check.state)}{check.description ? ` · ${check.description}` : ""}
-                        </Text>
-                      </View>
-                    </View>
-                    {isFailed && (
-                      <ActionButton
-                        theme={theme}
-                        label="准备修复草稿"
-                        icon="Sparkles"
-                        onPress={() => prepare({ ...snapshot, kind: "check", index, name: check.name })}
-                      />
-                    )}
-                  </View>
-                );
-              })}
-            </SectionCard>
-          )}
-
-          <PullError theme={theme} error={query.data.buildError} retry={() => { void query.refetch(); }} />
-
-          {query.data.builds.length > 0 && (
-            <SectionCard theme={theme}>
-              <SettingsSelect
-                label="失败构建"
-                value={build}
-                onValueChange={setBuild}
-                options={[
-                  { label: "选择失败构建查看阶段", value: "" },
-                  ...query.data.builds.map((item) => ({
-                    value: item.id,
-                    label: `${item.title} · ${item.event} · ${item.id}`,
-                  })),
-                ]}
-              />
-            </SectionCard>
-          )}
-          {query.data.moreBuilds && (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              此处显示最近 20 个失败构建，完整历史可在 CNB 查看。
-            </Text>
-          )}
         </>
-      )}
-
-      {build && stages.isFetching && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在读取失败阶段…</Text>
-      )}
-      <PullError theme={theme} error={stages.error?.message} retry={() => { void stages.refetch(); }} />
-      {stages.isSuccess && stages.data.length === 0 && (
+      ) : null}
+      <PullError theme={theme} error={pages.error} retry={retry ? () => { void retry(); } : undefined} />
+      {pages.loading ? <SpinnerText theme={theme} text={`正在读取失败构建第 ${pages.nextPage} 页…`} /> : null}
+      {pages.nextPage !== null && !pages.error ? (
+        <View style={{ alignSelf: "flex-end" }}>
+          <ActionButton theme={theme} small icon="Plus" label="加载更多失败构建"
+            disabled={pages.loading} onPress={() => { void loadMore(); }} />
+        </View>
+      ) : null}
+      {build && stages.isFetching ? <SpinnerText theme={theme} text="正在读取失败阶段…" /> : null}
+      {build ? <PullError theme={theme} error={stages.error?.message} retry={() => { void stages.refetch(); }} /> : null}
+      {stageList && stageList.length === 0 ? (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>CNB 未返回可查看的失败阶段。</Text>
-      )}
-      {stages.isSuccess && stages.data.length > 0 && (
+      ) : null}
+      {stageList && stageList.length > 0 ? (
         <SectionCard theme={theme}>
-          {stages.data.map((stage, index) => (
+          {stageList.map((stage, index) => (
             <View
               key={`${stage.pipeline}:${stage.id}`}
               style={{
@@ -502,14 +656,16 @@ function Checks({ theme, snapshot, queryKey, prepare }: PageProps) {
                 paddingVertical: 10,
                 borderTopWidth: index === 0 ? 0 : 1,
                 borderTopColor: colors.border,
+                flexWrap: "wrap",
               }}
             >
-              <View style={{ flex: 1, gap: 2 }}>
+              <View style={{ flex: 1, minWidth: 140, gap: 2 }}>
                 <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500" }}>{stage.name}</Text>
                 <Text style={{ color: colors.statusDanger, fontSize: 12 }}>{localizeCheckState(stage.state)}</Text>
               </View>
               <ActionButton
                 theme={theme}
+                small
                 label="带上日志准备草稿"
                 icon="FileText"
                 onPress={() => prepare({ ...snapshot, kind: "stage", build, pipeline: stage.pipeline, stage: stage.id })}
@@ -517,28 +673,34 @@ function Checks({ theme, snapshot, queryKey, prepare }: PageProps) {
             </View>
           ))}
         </SectionCard>
-      )}
-    </View>
+      ) : null}
+    </>
   );
 }
 
-function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
+function Feedback({ theme, snapshot, queryKey, prepare, resetDraft }: PageProps) {
   const read = useRpc(pullFeedback);
   const [page, setPage] = useState(1);
+  const colors = theme.colors;
   const query = useQuery({
     queryKey: [...queryKey, "feedback", page],
     queryFn: () => read({ ...snapshot, page }),
     retry: false,
   });
-  const colors = theme.colors;
+  const data = query.isSuccess ? query.data : undefined;
+  useEffect(() => {
+    if (query.error) resetDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.error]);
   return (
     <View style={{ gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+        <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
           评审与评论 · 第 {page} 页
         </Text>
         <ActionButton
           theme={theme}
+          small
           icon="RefreshCw"
           label={query.isFetching ? "读取中" : "刷新"}
           disabled={query.isFetching}
@@ -547,10 +709,8 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
       </View>
 
       <PullError theme={theme} error={query.error?.message} retry={() => { void query.refetch(); }} />
-      {query.isFetching && !query.data && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在读取评审和评论…</Text>
-      )}
-      {query.isSuccess && query.data.items.length === 0 && (
+      {query.isFetching && !data ? <SpinnerText theme={theme} text="正在读取评审和评论…" /> : null}
+      {data && data.items.length === 0 ? (
         <View style={{
           paddingHorizontal: 14,
           paddingVertical: 12,
@@ -561,39 +721,28 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
         }}>
           <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>此页暂无评审或评论。</Text>
         </View>
-      )}
-      {query.isSuccess && query.data.items.map((item) => {
-        const initial = Array.from(item.author)[0]?.toUpperCase() ?? "?";
+      ) : null}
+      {data ? data.items.map((item) => {
         const stateInfo = item.state ? reviewStateLabels[item.state.toLowerCase()] : undefined;
         return (
           <SectionCard key={item.id} theme={theme} padding={12}>
             <View style={{ gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <View style={{
-                    width: 20,
-                    height: 20,
-                    borderRadius: 10,
-                    backgroundColor: colors.surface2,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}>
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>{initial}</Text>
-                  </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", flex: 1, minWidth: 140 }}>
+                  <Avatar theme={theme} name={item.author} size={20} />
                   <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{item.author}</Text>
-                  {item.state && (
+                  {item.state ? (
                     <StatusPill
                       theme={theme}
                       label={stateInfo?.label ?? item.state}
                       tone={stateInfo?.tone ?? "muted"}
                     />
-                  )}
+                  ) : null}
                 </View>
                 {item.body.trim() ? (
                   <ActionButton
                     theme={theme}
+                    small
                     label="准备 Agent 草稿"
                     icon="Sparkles"
                     onPress={() => prepare({ ...snapshot, kind: "feedback", page, id: item.id })}
@@ -601,7 +750,7 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
                 ) : null}
               </View>
 
-              {item.path && (
+              {item.path ? (
                 <View style={{
                   alignSelf: "flex-start",
                   paddingHorizontal: 7,
@@ -615,7 +764,7 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
                     {item.path}{item.line ? `:${item.line}` : ""}{item.commit ? ` · ${item.commit.slice(0, 8)}` : ""}
                   </Text>
                 </View>
-              )}
+              ) : null}
 
               {item.body.trim() ? (
                 <View style={{
@@ -626,11 +775,11 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
                   borderWidth: 1,
                   borderColor: colors.border,
                 }}>
-                  <Markdown>{item.body}</Markdown>
+                  <CnbMarkdown theme={theme}>{item.body}</CnbMarkdown>
                 </View>
               ) : null}
 
-              {item.npc.length > 0 && (
+              {item.npc.length > 0 ? (
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {item.npc.map(({ name, state }, index) => (
                     <StatusPill
@@ -642,16 +791,17 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
                     />
                   ))}
                 </View>
-              )}
+              ) : null}
             </View>
           </SectionCard>
         );
-      })}
+      }) : null}
 
-      {(page > 1 || query.data?.more) && (
+      {data && (page > 1 || data.more) ? (
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
           <ActionButton
             theme={theme}
+            small
             icon="ChevronLeft"
             label="上一页"
             disabled={page <= 1}
@@ -659,13 +809,14 @@ function Feedback({ theme, snapshot, queryKey, prepare }: PageProps) {
           />
           <ActionButton
             theme={theme}
+            small
             label="下一页"
             trailingIcon="ChevronRight"
-            disabled={!query.data?.more}
+            disabled={!data.more}
             onPress={() => setPage((value) => value + 1)}
           />
         </View>
-      )}
+      ) : null}
     </View>
   );
 }
@@ -676,6 +827,7 @@ function DraftPreview({ draft, theme, onDone }: { draft: Draft; theme: Theme; on
     draft.agents.find((agent) => agent.preferred)?.id ?? (draft.agents.length === 1 ? draft.agents[0].id : ""),
   );
   const [composer] = useComposers({ agentId });
+  const colors = theme.colors;
   const insert = useMutation({
     async mutationFn() {
       if (!composer) throw new Error("所选 Agent 输入框不可用，请打开 Agent 后重试");
@@ -685,73 +837,64 @@ function DraftPreview({ draft, theme, onDone }: { draft: Draft; theme: Theme; on
     onSuccess: onDone,
   });
   const copy = useMutation({ mutationFn: () => copyText(text) });
-  const colors = theme.colors;
 
   return (
-    <SectionCard theme={theme} padding={14}>
-      <View style={{ gap: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="Sparkles" size={14} color={colors.accent} />
-            <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 13.5 }}>
-              Agent 草稿预览
-            </Text>
-          </View>
-          <ActionButton theme={theme} icon="X" label="关闭" onPress={onDone} />
-        </View>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          核对日志与外部资料后，可将草稿追加到选定 Agent 的输入框（发送由你决定）。
-        </Text>
-        <PullInput
-          theme={theme}
-          accessibilityLabel="Agent 草稿"
-          multiline
-          value={text}
-          onChangeText={setText}
-          style={{ minHeight: 140, maxHeight: 280, fontFamily: monoFont, fontSize: 12 }}
-        />
-        {draft.agents.length > 0 ? (
-          <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
-            <SettingsSelect
-              label="目标 Agent"
-              value={agentId}
-              onValueChange={setAgentId}
-              options={[
-                { label: "选择 Agent", value: "" },
-                ...draft.agents.map((agent) => ({
-                  value: agent.id,
-                  label: agent.preferred ? `${agent.title} · 原 ISSUE Agent` : agent.title,
-                })),
-              ]}
-            />
-          </View>
-        ) : (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-            此 PR 暂无可用的关联 Agent，可以直接复制草稿。
-          </Text>
-        )}
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-          {draft.agents.length > 0 && (
-            <ActionButton
-              theme={theme}
-              variant="primary"
-              icon="Send"
-              label={insert.isPending ? "写入中" : "追加到 Agent 输入框"}
-              disabled={!agentId || !text.trim() || insert.isPending}
-              onPress={() => insert.mutate()}
-            />
-          )}
-          <ActionButton
-            theme={theme}
-            icon="Copy"
-            label={copy.isSuccess ? "已复制" : "复制草稿"}
-            disabled={!text.trim() || copy.isPending}
-            onPress={() => copy.mutate()}
+    <View style={{ gap: 10 }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+        核对日志与外部资料后，可将草稿追加到选定 Agent 的输入框；发送由你决定，插件不会自动发送。
+      </Text>
+      <PullInput
+        theme={theme}
+        accessibilityLabel="Agent 草稿"
+        multiline
+        value={text}
+        onChangeText={setText}
+        style={{ minHeight: 140, maxHeight: 280, fontFamily: monoFont, fontSize: 12 }}
+      />
+      {draft.agents.length > 0 ? (
+        <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
+          <SettingsSelect
+            label="目标 Agent"
+            value={agentId}
+            onValueChange={setAgentId}
+            options={[
+              { label: "选择 Agent", value: "" },
+              ...draft.agents.map((agent) => ({
+                value: agent.id,
+                label: agent.preferred ? `${agent.title} · 原 ISSUE Agent` : agent.title,
+              })),
+            ]}
           />
         </View>
-        <PullError theme={theme} error={insert.error?.message ?? copy.error?.message} />
+      ) : (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+          此 PR 暂无可用的关联 Agent，可以直接复制草稿。
+        </Text>
+      )}
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        {draft.agents.length > 0 ? (
+          <ActionButton
+            theme={theme}
+            variant="primary"
+            icon="Send"
+            label={insert.isPending ? "写入中" : "追加到 Agent 输入框"}
+            disabled={!agentId || !text.trim() || insert.isPending}
+            onPress={() => insert.mutate()}
+          />
+        ) : null}
+        <ActionButton
+          theme={theme}
+          icon="Copy"
+          label={copy.isSuccess ? "已复制" : "复制草稿"}
+          disabled={!text.trim() || copy.isPending}
+          onPress={() => copy.mutate()}
+        />
       </View>
-    </SectionCard>
+      <PullError theme={theme} error={insert.error?.message ?? copy.error?.message} />
+      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+        <ActionButton theme={theme} small subtle label="返回原页" onPress={onDone} />
+      </View>
+    </View>
   );
 }
 
@@ -781,67 +924,77 @@ function PullActions({ snapshot, pr, theme, navigation, refresh, showFeedback }:
       <SectionCard theme={theme} padding={13}>
         <View style={{ gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+            <View style={{ flex: 1, minWidth: 160, gap: 3 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Icon name="GitFork" size={14} color={colors.foregroundMuted} />
                 <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>独立评审工作区</Text>
               </View>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
                 {sameRepo
-                  ? `检出固定提交 ${pr.head.sha.slice(0, 12)} 并设置比较基准`
-                  : "Fork PR 可在「文件与评审」页直接评审；独立 worktree 当前仅支持同仓库 PR。"}
+                  ? `检出源提交 ${pr.head.sha.slice(0, 12)}，以目标提交 ${pr.base.sha.slice(0, 12)} 作为固定比较基准。`
+                  : "Fork PR 可在「文件与评审」中直接评审；独立评审工作区仅支持同仓库 PR。"}
               </Text>
             </View>
-            {sameRepo && (
+            {sameRepo ? (
               <ActionButton
                 theme={theme}
                 variant="primary"
+                small
                 icon="FolderPlus"
                 label={worktree.isPending ? "创建中" : "创建或复用"}
                 disabled={busy}
                 onPress={() => worktree.mutate()}
               />
-            )}
+            ) : null}
           </View>
-          {worktree.data && (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 4 }}>
+          {worktree.data ? (
+            <View style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingTop: 6,
+              flexWrap: "wrap",
+            }}>
               <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, flex: 1 }}>
                 {worktree.data.title}
               </Text>
               <ActionButton
                 theme={theme}
+                small
                 label="打开评审工作区"
                 trailingIcon="ChevronRight"
                 disabled={!navigation}
                 onPress={() => { if (worktree.data) navigation?.openWorkspace({ workspaceId: worktree.data.id }); }}
               />
             </View>
-          )}
+          ) : null}
         </View>
       </SectionCard>
       <PullError theme={theme} error={worktree.error?.message} />
 
-      {open && (
+      {open ? (
         <SectionCard theme={theme} padding={13}>
           <View style={{ gap: 8 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-              <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+              <View style={{ flex: 1, minWidth: 160, gap: 3 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Icon name="Bot" size={14} color={colors.foregroundMuted} />
                   <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>CodeBuddy NPC 评审</Text>
                 </View>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                  在此 PR 发布 @CodeBuddy 评论请求针对当前提交的代码审查
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                  使用当前 CNB 账号在此 PR 发布 @CodeBuddy 评论，请求针对当前提交的代码审查。
                 </Text>
               </View>
               <ActionButton
                 theme={theme}
+                small
                 label={confirmNpc ? "取消" : "请求 NPC 评审"}
                 disabled={busy}
                 onPress={() => setConfirmNpc(!confirmNpc)}
               />
             </View>
-            {confirmNpc && (
+            {confirmNpc ? (
               <View style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -851,30 +1004,31 @@ function PullActions({ snapshot, pr, theme, navigation, refresh, showFeedback }:
                 borderRadius: 8,
                 backgroundColor: colors.surface1,
                 borderWidth: 1,
-                borderColor: colors.border,
+                borderColor: tintColor(colors.statusWarning, 0.3) ?? colors.border,
                 flexWrap: "wrap",
               }}>
-                <Text style={{ color: colors.foreground, fontSize: 12.5, flex: 1 }}>
+                <Text style={{ color: colors.foreground, fontSize: 12.5, flex: 1, minWidth: 150 }}>
                   确认以当前 CNB 账号发布 @CodeBuddy 评论？
                 </Text>
                 <ActionButton
                   theme={theme}
                   variant="primary"
+                  small
                   label={npc.isPending ? "提交中" : "确认请求"}
                   disabled={busy}
                   onPress={() => npc.mutate()}
                 />
               </View>
-            )}
-            {npc.data && (
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            ) : null}
+            {npc.data ? (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <StatusPill theme={theme} label="已提交 NPC 评审请求" tone="success" dot />
-                <ActionButton theme={theme} label="查看反馈" trailingIcon="ChevronRight" onPress={showFeedback} />
+                <ActionButton theme={theme} small label="查看反馈" trailingIcon="ChevronRight" onPress={showFeedback} />
               </View>
-            )}
+            ) : null}
           </View>
         </SectionCard>
-      )}
+      ) : null}
       <PullError theme={theme} error={npc.error?.message} />
     </View>
   );

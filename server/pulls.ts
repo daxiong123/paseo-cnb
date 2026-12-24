@@ -1,22 +1,24 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import type { RpcOutput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { z } from "zod";
 import {
-  createPull, currentPull, diffLines, failed, openPullWorktree, pullChecks, pullDraft, pullFeedback,
+  createPull, currentPull, diffLines, failed, inboxCount, openPullWorktree, pullBuilds, pullChecks, pullDraft, pullFeedback,
   pullFile, pullFiles, pullInbox, pullKey, pullLink, pullOverview, pullReview, pullStages, requestNpc, type pull,
 } from "../shared/pulls.ts";
-import { resolveManualRepository, type cnb, type Repository } from "./cnb.ts";
+import { requirePageAccount, type cnb, type Repository } from "./cnb.ts";
+import { inboxRepositories } from "./inbox-repositories.ts";
+import { countInbox } from "./inbox-count.ts";
 import {
   cnbRemotes, describe, getWorkspace, git, issueMetadata, issueOperation, linkedWorkspace, matchesGitRepository,
-  selectGitRepository, workspacePages,
+  workspacePages,
   type Paseo, type Workspace,
 } from "./workspaces.ts";
 
 type Client = ReturnType<typeof cnb>;
 type Pull = z.infer<typeof pull>;
 type Target = { workspace: Workspace; repo: Repository; getClient(): Promise<Client> };
-type Snapshot = { workspaceId: string; number: string; head: string; base: string; repository: string };
+type Snapshot = RpcInput<typeof pullChecks>;
 type Dependencies = {
   api(): Promise<Client>;
   target(workspaceId: string, context: PluginHandlerContext): Promise<Target>;
@@ -43,8 +45,51 @@ export async function readRevision(client: Client, repo: Repository, input: { nu
   return pr;
 }
 
+// A failed CI endpoint must not discard other, independently authorised results.
+async function readSection<T>(request: Promise<T>) {
+  try {
+    return { value: await request, error: null };
+  } catch (error) {
+    return { value: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function revisionChecks(client: Client, repo: Repository, pr: Pull) {
+  const report = await readSection(client.pullChecks(repo, pr.number));
+  const reported = report.value;
+  const head = pr.head.sha;
+  if (reported?.sha === head) {
+    return { state: reported.state, checks: reported.checks, checkError: null, merge: null, mergeError: null };
+  }
+
+  // CNB can report a trial merge, even when no individual checks ran on it.
+  // Only the exact source SHA can supply the source results, including for forks.
+  async function verifiedMerge() {
+    if (!reported?.sha) return null;
+    const parents = await client.commitParents(repo, reported.sha);
+    if (parents.length < 2 || !parents.includes(head)) {
+      throw new Error("PR 检查对应的提交不是包含当前源提交的合并提交，已排除该结果");
+    }
+    return { ...reported, sha: reported.sha, currentBase: parents.includes(pr.base.sha) };
+  }
+  const [source, merge] = await Promise.all([
+    readSection(client.commitChecks(pr.head.path, head)),
+    readSection(verifiedMerge()),
+  ]);
+  const mergeError = report.error ?? merge.error;
+  console.info("cnb.pull.checks.revision", {
+    repositoryId: repo.id, number: pr.number, head, base: pr.base.sha, reported: reported?.sha,
+    currentBase: merge.value?.currentBase, sourceCount: source.value?.checks.length,
+    sourceFailed: Boolean(source.error), mergeFailed: Boolean(mergeError),
+  });
+  return {
+    state: source.value?.state ?? "", checks: source.value?.checks ?? [], checkError: source.error,
+    merge: merge.value, mergeError,
+  };
+}
+
 async function requireBuild(client: Client, repo: Repository, head: string, build: string) {
-  const { builds } = await client.failureBuilds(repo, head);
+  const { builds } = await client.failureBuilds(repo, head, 1, build);
   if (!builds.some((candidate) => candidate.id === build && failed(candidate.state))) {
     throw new Error("该构建不在当前提交的失败构建中，请刷新检查");
   }
@@ -147,10 +192,19 @@ export async function createReviewWorkspace(paseo: Paseo, workspace: Workspace, 
 }
 
 export function registerPulls(server: PluginServerContext, { api, target, related, readPreferences, serial }: Dependencies) {
-  async function revision(input: Snapshot, context: PluginHandlerContext) {
+  async function pullTarget(input: RpcInput<typeof pullOverview>, context: PluginHandlerContext) {
     const { workspace, repo, getClient } = await target(input.workspaceId, context);
-    if (repo.path !== input.repository) throw new Error("仓库配对已变化，请重新打开 PR");
+    if (repo.path !== input.repository || (input.repositoryId !== undefined && input.repositoryId !== repo.id)) {
+      console.warn("cnb.pull.repository-changed", { workspaceId: workspace.id, expectedId: input.repositoryId, currentId: repo.id });
+      throw new Error("仓库配对已变化，请重新打开 PR");
+    }
     const client = await getClient();
+    await requirePageAccount(client, input.username);
+    return { workspace, repo, client };
+  }
+
+  async function revision(input: Snapshot, context: PluginHandlerContext) {
+    const { workspace, repo, client } = await pullTarget(input, context);
     const pr = await readRevision(client, repo, input);
     return { workspace, repo, client, pr };
   }
@@ -217,11 +271,11 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
     });
   });
 
-  server.handle(pullOverview, async ({ workspaceId, number, repository }, context) => {
-    const { workspace, repo, getClient } = await target(workspaceId, context);
-    if (repo.path !== repository) throw new Error("仓库配对已变化，请重新打开 PR");
+  server.handle(pullOverview, async (input, context) => {
+    const { number } = input;
+    const { workspace, repo, client } = await pullTarget(input, context);
     const [pr, activityLinks] = await Promise.all([
-      getClient().then((client) => client.pull(repo, number)),
+      client.pull(repo, number),
       related(context, workspace, repo, "pulls", number),
     ]);
     const workspaces = new Map(activityLinks.map((link) => [link.id, link]));
@@ -237,19 +291,33 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
   server.handle(pullChecks, async (input, context) => {
     const { client, repo, pr } = await revision(input, context);
     const [checks, builds] = await Promise.all([
-      client.pullChecks(repo, pr.number, pr.head.sha),
-      client.failureBuilds(repo, pr.head.sha).then(
-        (result) => ({ ...result, buildError: null }),
-        (error: unknown) => ({ builds: [], moreBuilds: false, buildError: error instanceof Error ? error.message : String(error) }),
-      ),
+      revisionChecks(client, repo, pr),
+      readSection(client.failureBuilds(repo, pr.head.sha)),
     ]);
-    return { ...checks, ...builds };
+    await readRevision(client, repo, input);
+    return { ...checks, builds: builds.value?.builds ?? [], moreBuilds: builds.value?.moreBuilds ?? false, buildError: builds.error };
+  });
+
+  server.handle(pullBuilds, async (input, context) => {
+    const { number, repository, page } = input;
+    try {
+      const { client, repo, pr } = await revision(input, context);
+      const result = await client.failureBuilds(repo, pr.head.sha, page);
+      await readRevision(client, repo, input);
+      console.info("cnb.pull.builds.page", { repository, number, page, count: result.builds.length, more: result.moreBuilds });
+      return result;
+    } catch (error) {
+      console.error("cnb.pull.builds.page.failed", { repository, number, page });
+      throw error;
+    }
   });
 
   server.handle(pullStages, async (input, context) => {
     const { client, repo } = await revision(input, context);
     await requireBuild(client, repo, input.head, input.build);
-    return (await client.buildStages(repo, input.build)).filter((stage) => failed(stage.state));
+    const stages = (await client.buildStages(repo, input.build)).filter((stage) => failed(stage.state));
+    await readRevision(client, repo, input);
+    return stages;
   });
 
   server.handle(pullFeedback, async (input, context) => {
@@ -284,9 +352,15 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
       if (!item?.body.trim()) throw new Error("未找到有正文的评审意见，请刷新");
       evidence = { ...item, body: item.body.slice(0, 6000), truncated: item.body.length > 6000 };
     } else if (input.kind === "check") {
-      const candidate = (await client.pullChecks(repo, pr.number, pr.head.sha)).checks[input.index];
+      const checks = await revisionChecks(client, repo, pr);
+      const checkSha = input.checkSha ?? pr.head.sha;
+      const source = checkSha === pr.head.sha;
+      const error = source ? checks.checkError : checks.mergeError;
+      if (error) throw new Error(error);
+      const group = source ? checks : checks.merge?.currentBase && checks.merge.sha === checkSha ? checks.merge : null;
+      const candidate = group?.checks[input.index];
       if (!candidate || candidate.name !== input.name || !failed(candidate.state)) throw new Error("检查结果已变化，请刷新");
-      evidence = { ...candidate, description: candidate.description.slice(0, 6000) };
+      evidence = { checkSha, ...candidate, description: candidate.description.slice(0, 6000) };
     } else {
       await requireBuild(client, repo, pr.head.sha, input.build);
       const stages = await client.buildStages(repo, input.build);
@@ -318,7 +392,7 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
         }
       }
     }
-    const { username } = await client.account();
+    const username = input.username ?? (await client.account()).username;
     const result = await client.submitReview(repo, pr.number, input, username, () => readRevision(client, repo, input));
     console.info("cnb.pull.review", {
       repo: repo.path, number: pr.number, event: input.event, workspaceId: input.workspaceId, requestId: input.requestId,
@@ -331,7 +405,7 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
 
   server.handle(requestNpc, (input, context) => write(input, context, async ({ client, repo, pr }) => {
     if (pr.state !== "open") throw new Error("只有开启的 PR 可以请求 NPC 评审");
-    const { username } = await client.account();
+    const username = input.username ?? (await client.account()).username;
     const result = await client.requestNpcReview(
       repo, pr.number, pr.head.sha, username, () => readRevision(client, repo, input),
     );
@@ -339,46 +413,23 @@ export function registerPulls(server: PluginServerContext, { api, target, relate
     return result;
   }));
 
+  server.handle(inboxCount, async ({ username }, { paseo }) => {
+    try {
+      const [{ projects }, client] = await Promise.all([readPreferences(), api()]);
+      return await countInbox(paseo, projects, client, username);
+    } catch (error) {
+      console.error("cnb.inbox.count.failed", { reason: error instanceof Error ? error.name : "unknown" });
+      throw error;
+    }
+  });
+
   server.handle(pullInbox, async ({ kind, page }, { paseo }) => {
     const client = await api();
     const { username } = await client.account();
     const { projects } = await readPreferences();
-    const workspaces = new Map<string, string>();
-    for await (const entries of workspacePages(paseo)) {
-      for (const workspace of entries) {
-        if (!workspace.archivingAt && !workspaces.has(workspace.projectId)) workspaces.set(workspace.projectId, workspace.id);
-      }
-    }
-    const candidates = new Map<string, { repo: Repository; projectId: string; workspaceId: string | null }>();
-    const catalog = await paseo.projects.list();
-    const knownProjects = new Map(catalog.projects.map((project) => [project.projectId, project]));
-    function include(repo: Repository, projectId: string, workspaceId: string | null) {
-      const existing = candidates.get(repo.id);
-      if (!existing || (!existing.workspaceId && (workspaceId || !knownProjects.has(existing.projectId)))) {
-        candidates.set(repo.id, { repo, projectId, workspaceId });
-      }
-    }
-    const discoveryIssues: RpcOutput<typeof pullInbox>["discoveryIssues"] = [];
-    const projectIds = new Set([...Object.keys(projects), ...knownProjects.keys()]);
-    const discovered = await Promise.all([...projectIds].map(async (projectId) => {
-      const project = knownProjects.get(projectId);
-      const manual = projects[projectId];
-      const workspaceId = workspaces.get(projectId) ?? null;
-      try {
-        const repo = manual ? await resolveManualRepository(manual, client.repo)
-          : project && await selectGitRepository(await cnbRemotes(project), client.repo);
-        return repo ? { repo, projectId, workspaceId } : null;
-      } catch (error) {
-        console.warn("cnb.inbox.discovery.failed", { projectId });
-        discoveryIssues.push({
-          projectId, title: project?.projectDisplayName ?? manual.path, workspaceId, error: error instanceof Error ? error.message : String(error),
-        });
-        return null;
-      }
-    }));
-    for (const candidate of discovered) if (candidate) include(candidate.repo, candidate.projectId, candidate.workspaceId);
-    const repositories = await Promise.all([...candidates.values()].map(async ({ repo, projectId, workspaceId }) => {
-      const base = { path: repo.path, projectId, workspaceId };
+    const { candidates, discoveryIssues } = await inboxRepositories(paseo, projects, client);
+    const repositories = await Promise.all(candidates.map(async ({ repo, projectId, workspaceId }) => {
+      const base = { id: repo.id, path: repo.path, projectId, workspaceId };
       try {
         return { ...base, error: null, ...await client.inbox(repo, kind, username, page) };
       } catch (error) {

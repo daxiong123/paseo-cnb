@@ -1,17 +1,62 @@
-import { useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Fragment, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { RpcInput } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { diffLines, pullFile, pullFiles, pullReview } from "../shared/pulls";
 import { newRequestId } from "../shared/cnb";
 import { tintColor } from "./inbox-helpers";
-import { ActionButton, monoFont, PullError, PullInput, SectionCard, SegmentedTabs, StatusPill, type Theme } from "./pull-ui";
+import {
+  ActionButton, FieldLabel, monoFont, Notice, PullError, PullInput, SectionCard, SegmentedTabs, SpinnerText,
+  StatusPill, type Theme,
+} from "./pull-ui";
 
 type Review = RpcInput<typeof pullReview>;
 type Snapshot = RpcInput<typeof pullFiles>;
-type Location = Omit<Review["comments"][number], "body"> & { revision: string };
+export type ReviewSide = "left" | "right";
+export type ReviewEvent = Review["event"];
+
+export type ReviewComment = {
+  path: string;
+  side: ReviewSide;
+  line: number;
+  revision: string;
+  body: string;
+};
+
+export type ReviewLocation = {
+  path: string;
+  side: ReviewSide;
+  line: number;
+  revision: string;
+};
+
+export type ReviewDraft = {
+  path: string;
+  event: ReviewEvent;
+  body: string;
+  summaryRevision: string;
+  comments: ReviewComment[];
+  location: ReviewLocation | null;
+  lineBody: string;
+  lineLimit: number;
+  moving?: number;
+  attempt?: { signature: string; id: string; pending: boolean; error?: string };
+};
+
+export function emptyReviewDraft(revision = ""): ReviewDraft {
+  return {
+    path: "",
+    event: "comment",
+    body: "",
+    summaryRevision: revision,
+    comments: [],
+    location: null,
+    lineBody: "",
+    lineLimit: 160,
+  };
+}
 
 const decisions = [
   { value: "comment", label: "评论" },
@@ -27,27 +72,43 @@ function fileStatusMeta(status: string, colors: Theme["colors"]) {
   return { badge: "M", color: colors.accent };
 }
 
-export function PullReview({ snapshot, queryKey, theme, isOpen, visible, refresh }: {
+function directoryOf(path: string) {
+  const index = path.lastIndexOf("/");
+  return index === -1 ? "" : path.slice(0, index);
+}
+
+export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact, refresh, draft, onDraftChange }: {
   snapshot: Snapshot;
   queryKey: readonly unknown[];
   theme: Theme;
   isOpen: boolean;
   visible: boolean;
+  compact?: boolean;
   refresh(): Promise<void>;
+  draft?: ReviewDraft;
+  onDraftChange?(draft: ReviewDraft | null): void;
 }) {
   const readFiles = useRpc(pullFiles);
   const readFile = useRpc(pullFile);
   const submit = useRpc(pullReview);
-  const [path, setPath] = useState("");
-  const [location, setLocation] = useState<Location | null>(null);
-  const [lineBody, setLineBody] = useState("");
-  const [comments, setComments] = useState<(Location & { body: string })[]>([]);
-  const [event, setEvent] = useState<Review["event"]>("comment");
-  const [body, setBody] = useState("");
   const revision = `${snapshot.head}:${snapshot.base}`;
-  const [summaryRevision, setSummaryRevision] = useState(revision);
-  const [lineLimit, setLineLimit] = useState(160);
-  const attempt = useRef<{ signature: string; id: string } | null>(null);
+  const controlled = Boolean(onDraftChange);
+  const [internal, setInternal] = useState<ReviewDraft>(() => emptyReviewDraft(revision));
+  const current = controlled ? (draft ?? emptyReviewDraft(revision)) : internal;
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const [width, setWidth] = useState(0);
+  const narrow = compact || width < 600;
+  const moveHint = current.moving !== undefined;
+
+  function update(patch: Partial<ReviewDraft>) {
+    const next = { ...current, ...patch };
+    if (controlled) onDraftChange?.(next);
+    else setInternal(next);
+  }
+  function reset() {
+    if (controlled) onDraftChange?.(null);
+    else setInternal(emptyReviewDraft(revision));
+  }
 
   const files = useQuery({
     queryKey: [...queryKey, "files"],
@@ -55,412 +116,566 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, refresh
     enabled: visible,
     retry: false,
   });
+  const fileList = files.isSuccess ? files.data : [];
+  const selectedPath = fileList.some((entry) => entry.path === current.path) ? current.path : fileList[0]?.path ?? "";
   const file = useQuery({
-    queryKey: [...queryKey, "file", path],
-    queryFn: () => readFile({ ...snapshot, path }),
-    enabled: visible && Boolean(path),
+    queryKey: [...queryKey, "file", selectedPath],
+    queryFn: () => readFile({ ...snapshot, path: selectedPath }),
+    enabled: visible && Boolean(selectedPath),
     retry: false,
   });
-  const patch = file.isSuccess ? file.data.patch : "";
+  const patch = file.isSuccess && files.isSuccess ? file.data.patch : "";
   const lines = useMemo(() => patch ? diffLines(patch) : [], [patch]);
   const review = useMutation({
     mutationFn: submit,
+    onError(error, payload) {
+      const { requestId, ...request } = payload;
+      update({ attempt: { signature: JSON.stringify(request), id: requestId, pending: false, error: error.message } });
+    },
     onSuccess: () => {
-      attempt.current = null;
-      setBody("");
-      setComments([]);
-      setEvent("comment");
-      setLocation(null);
-      setLineBody("");
+      reset();
       return refresh();
     },
   });
 
+  const busy = Boolean(current.attempt?.pending || review.isPending);
   const colors = theme.colors;
-  function selectFile(nextPath: string) {
-    setPath(nextPath);
-    setLineLimit(160);
-    setLocation(null);
-  }
   if (!visible) return null;
 
-  const staleLines = comments.some((comment) => comment.revision !== revision);
-  const staleSummary = Boolean(event !== "comment" || body.trim()) && summaryRevision !== revision;
-  const canSubmit = isOpen && !review.isPending && !lineBody.trim() && !staleLines && !staleSummary
-    && (event === "approve" || comments.length > 0 || Boolean(body.trim()));
+  const staleLines = current.comments.some((comment) => comment.revision !== revision);
+  const staleLocation = Boolean(current.location && current.location.revision !== revision);
+  const staleSummary = Boolean(current.event !== "comment" || current.body.trim()) && current.summaryRevision !== revision;
+  const canSubmit = isOpen && !busy && !moveHint && !current.lineBody.trim() && !staleLines && !staleSummary
+    && files.isSuccess && !file.isError
+    && !staleLocation
+    && (current.event === "approve" || current.comments.length > 0 || Boolean(current.body.trim()));
 
+  function selectPath(nextPath: string) {
+    update({ path: nextPath, lineLimit: 160, location: current.lineBody ? current.location : null });
+  }
   function submitDraft() {
     if (!canSubmit) return;
-    const payload = { ...snapshot, event, body, comments: comments.map(({ revision: _, ...comment }) => comment) };
+    const payload = {
+      ...snapshot,
+      event: current.event,
+      body: current.body,
+      comments: current.comments.map(({ revision: _revision, ...comment }) => comment),
+    };
     const signature = JSON.stringify(payload);
-    if (attempt.current?.signature !== signature) attempt.current = { signature, id: newRequestId() };
-    review.mutate({ ...payload, requestId: attempt.current.id });
+    const id = current.attempt?.signature === signature ? current.attempt.id : newRequestId();
+    update({ attempt: { signature, id, pending: true } });
+    review.mutate({ ...payload, requestId: id });
+  }
+  function removeComment(index: number) {
+    if (moveHint || busy) return;
+    update({ comments: current.comments.filter((_, item) => item !== index) });
+  }
+  function startMove(index: number, edit = false) {
+    const comment = current.comments[index];
+    if (!comment || busy || moveHint || current.lineBody.trim()) return;
+    // Keep the original until the replacement is confirmed, including when the old file is gone.
+    update({
+      moving: index,
+      path: fileList.some((candidate) => candidate.path === comment.path) ? comment.path : selectedPath,
+      location: edit ? comment : null,
+      lineBody: comment.body,
+    });
+  }
+  function cancelEdit() {
+    update({ lineBody: "", location: null, moving: undefined });
+  }
+  function addComment() {
+    const location = current.location;
+    if (!location || location.revision !== revision || !current.lineBody.trim()) return;
+    if (!moveHint && current.comments.length >= 20) return;
+    const comments = [...current.comments];
+    comments[current.moving ?? comments.length] = { ...location, body: current.lineBody.trim() };
+    update({ comments, location: null, lineBody: "", moving: undefined });
+  }
+
+  const directories = [...new Set(fileList.map((entry) => directoryOf(entry.path)))];
+
+  function renderInlineEditor() {
+    const location = current.location;
+    if (!location || location.revision !== revision) return null;
+    return (
+      <View style={{
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        gap: 7,
+        backgroundColor: colors.surface1,
+        borderTopWidth: 1,
+        borderTopColor: colors.border,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+        borderLeftWidth: 2,
+        borderLeftColor: colors.accent,
+      }}>
+        <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+          {location.side === "left" ? "旧版本" : "新版本"}第 {location.line} 行 · 行内意见
+        </Text>
+        <PullInput
+          theme={theme}
+          accessibilityLabel="逐行评论"
+          placeholder="说明这一行需要注意的问题…"
+          value={current.lineBody}
+          onChangeText={(value) => update({ lineBody: value })}
+          multiline
+          maxLength={5000}
+          editable={isOpen && !busy}
+        />
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+            已暂存 {current.comments.length}/20 条
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {current.lineBody.trim() ? <ActionButton theme={theme} small subtle label="改选行"
+              disabled={busy} onPress={() => update({ location: null })} /> : null}
+            <ActionButton
+              theme={theme}
+              small
+              subtle
+              label="取消"
+              disabled={busy}
+              onPress={cancelEdit}
+            />
+            <ActionButton
+              theme={theme}
+              small
+              variant="primary"
+              icon="Plus"
+              label={moveHint ? "保存重选位置" : "加入评审"}
+              disabled={!isOpen || !current.lineBody.trim() || (!moveHint && current.comments.length >= 20) || busy}
+              onPress={addComment}
+            />
+          </View>
+        </View>
+      </View>
+    );
   }
 
   return (
-    <View style={{ gap: 12 }}>
-      {/* Changed Files Strip */}
-      <View style={{ gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-            变更文件{files.isSuccess ? ` (${files.data.length})` : ""}
-          </Text>
-          {files.isFetching && <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>加载中…</Text>}
+    <View style={{ gap: 12 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+      <View style={{ flexDirection: narrow ? "column" : "row", alignItems: "stretch", gap: 10 }}>
+        <View style={{ gap: 8, width: narrow ? undefined : Math.min(220, Math.round(width * 0.26)) }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
+              变更文件{files.isSuccess ? ` (${fileList.length})` : ""}
+            </Text>
+            {files.isFetching ? <SpinnerText theme={theme} text="加载中…" /> : null}
+          </View>
+          <PullError theme={theme} error={files.error?.message} retry={() => { void files.refetch(); }} />
+          {files.isSuccess && fileList.length === 0 ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>此 PR 暂无变更文件。</Text>
+          ) : null}
+
+          {files.isSuccess && fileList.length > 0 && narrow ? (
+            <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
+              <SettingsSelect
+                label="变更文件"
+                value={selectedPath}
+                onValueChange={selectPath}
+                disabled={busy}
+                options={fileList.map((entry) => {
+                  const meta = fileStatusMeta(entry.status, colors);
+                  return { value: entry.path, label: `${meta.badge} ${entry.path}` };
+                })}
+              />
+            </View>
+          ) : null}
+
+          {files.isSuccess && fileList.length > 0 && !narrow ? (
+            <SectionCard theme={theme}>
+              {directories.map((directory) => {
+                const entries = fileList.filter((entry) => directoryOf(entry.path) === directory);
+                const collapsed = Boolean(collapsedDirs[directory]);
+                return (
+                  <Fragment key={directory || "(root)"}>
+                    {directory ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded: !collapsed }}
+                        accessibilityLabel={`${collapsed ? "展开" : "折叠"}目录 ${directory}`}
+                        onPress={() => setCollapsedDirs((state) => ({ ...state, [directory]: !state[directory] }))}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          backgroundColor: colors.surface1,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.border,
+                        }}
+                      >
+                        <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
+                        <Icon name="FolderGit2" size={13} color={colors.foregroundMuted} />
+                        <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontFamily: monoFont, flex: 1 }}>{directory}</Text>
+                      </Pressable>
+                    ) : null}
+                    {collapsed ? null : entries.map((entry) => {
+                      const active = selectedPath === entry.path;
+                      const meta = fileStatusMeta(entry.status, colors);
+                      const commentCount = current.comments.filter((comment) => comment.path === entry.path).length;
+                      return (
+                        <Pressable
+                          key={entry.path}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          disabled={busy}
+                          onPress={() => selectPath(entry.path)}
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 7,
+                            paddingHorizontal: 11,
+                            paddingVertical: 7,
+                            borderTopWidth: 1,
+                            borderTopColor: colors.border,
+                            backgroundColor: active ? colors.surface1 : pressed ? colors.surface2 : colors.surface0,
+                          })}
+                        >
+                          <Text style={{ color: meta.color, fontSize: 11, fontWeight: "700", fontFamily: monoFont, width: 12 }}>
+                            {meta.badge}
+                          </Text>
+                          <Text numberOfLines={1} style={{
+                            color: active ? colors.foreground : colors.foregroundMuted,
+                            fontSize: 12,
+                            fontFamily: monoFont,
+                            fontWeight: active ? "600" : "400",
+                            flex: 1,
+                          }}>
+                            {directory ? entry.path.slice(directory.length + 1) : entry.path}
+                          </Text>
+                          {commentCount > 0 ? (
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                              <Icon name="MessageSquare" size={11} color={colors.foregroundMuted} />
+                              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{commentCount}</Text>
+                            </View>
+                          ) : null}
+                        </Pressable>
+                      );
+                    })}
+                  </Fragment>
+                );
+              })}
+            </SectionCard>
+          ) : null}
         </View>
-        <PullError theme={theme} error={files.error?.message} retry={() => { void files.refetch(); }} />
-        {files.isSuccess && files.data.length === 0 && (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>此 PR 暂无变更文件。</Text>
-        )}
-        {files.isSuccess && files.data.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ flexDirection: "row", gap: 6 }}
-          >
-            {files.data.map((entry) => {
-              const active = path === entry.path;
-              const meta = fileStatusMeta(entry.status, colors);
-              return (
-                <Pressable
-                  key={entry.path}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  disabled={review.isPending}
-                  onPress={() => selectFile(entry.path)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: active ? colors.accent : colors.border,
-                    backgroundColor: active
-                      ? (tintColor(colors.accent, 0.1) ?? colors.surface2)
-                      : pressed
+
+        <View style={{ gap: 8, minWidth: 0, flex: narrow ? undefined : 1 }}>
+          <PullError theme={theme} error={file.error?.message} retry={() => { void file.refetch(); }} />
+          {file.isFetching && !file.data ? <SpinnerText theme={theme} text="正在读取文件差异…" /> : null}
+          {file.isSuccess && !lines.length ? (
+            <View style={{
+              paddingHorizontal: 14,
+              paddingVertical: 12,
+              borderRadius: 9,
+              borderWidth: 1,
+              borderStyle: "dashed",
+              borderColor: colors.border,
+            }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>CNB 未返回此文件的文本差异。</Text>
+            </View>
+          ) : null}
+
+          {lines.length > 0 ? (
+            <SectionCard theme={theme}>
+              <View style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 12,
+                paddingVertical: 8,
+                backgroundColor: colors.surface1,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.border,
+              }}>
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontFamily: monoFont, flex: 1 }}>
+                  {selectedPath}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  {isOpen ? "点击代码行添加行内评论" : `${lines.length} 行`}
+                </Text>
+              </View>
+              {lines.slice(0, current.lineLimit).map((line, index) => {
+                const side: ReviewSide = line.right !== null ? "right" : "left";
+                const number = line[side];
+                const location = current.location;
+                const selected = Boolean(location && location.revision === revision && location.path === selectedPath
+                  && location.line === number && location.side === side);
+                const isAdd = line.right !== null && line.left === null && line.text.startsWith("+");
+                const isDel = line.left !== null && line.right === null && line.text.startsWith("-");
+                const isHunk = line.text.startsWith("@@");
+                const rowBg = selected
+                  ? (tintColor(colors.accent, 0.16) ?? colors.surface2)
+                  : isAdd
+                    ? (tintColor(colors.statusSuccess, 0.11) ?? colors.surface0)
+                    : isDel
+                      ? (tintColor(colors.statusDanger, 0.1) ?? colors.surface0)
+                      : isHunk
                         ? colors.surface2
-                        : colors.surface1,
-                  })}
-                >
-                  <Text style={{ color: meta.color, fontSize: 11, fontWeight: "700", fontFamily: monoFont }}>
-                    {meta.badge}
+                        : colors.surface0;
+                const textColor = isHunk || number === null ? colors.foregroundMuted : colors.foreground;
+                const inlineComments = number === null ? [] : current.comments.filter((comment) =>
+                  comment.revision === revision && comment.path === selectedPath && comment.line === number && comment.side === side);
+
+                return (
+                  <View key={index}>
+                    <Pressable
+                      accessibilityRole={number !== null && isOpen ? "button" : undefined}
+                      accessibilityLabel={number !== null && isOpen ? `评论第 ${number} 行 ${line.text}` : undefined}
+                      disabled={number === null || !isOpen || busy ||
+                        Boolean(current.location && current.lineBody.trim() && !selected && !staleLocation)}
+                      onPress={() => {
+                        if (number === null) return;
+                        update({ location: { path: selectedPath, side, line: number, revision } });
+                      }}
+                      style={{
+                        backgroundColor: rowBg,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        flexDirection: "row",
+                        gap: 8,
+                        borderLeftWidth: selected ? 3 : 0,
+                        borderLeftColor: colors.accent,
+                      }}
+                    >
+                      <Text style={{
+                        color: colors.foregroundMuted,
+                        width: 64,
+                        fontFamily: monoFont,
+                        fontSize: 11.5,
+                        textAlign: "right",
+                      }}>
+                        {line.left ?? ""} {line.right ?? ""}
+                      </Text>
+                      <Text
+                        selectable={!isOpen || number === null}
+                        style={{
+                          color: textColor,
+                          fontFamily: monoFont,
+                          fontSize: 12,
+                          lineHeight: 17,
+                          flex: 1,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {line.text || " "}
+                      </Text>
+                    </Pressable>
+                    {selected ? renderInlineEditor() : null}
+                    {inlineComments.map((comment, commentIndex) => (
+                      <View
+                        key={`inline-${commentIndex}`}
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          gap: 5,
+                          backgroundColor: colors.surface1,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.border,
+                          borderBottomWidth: 1,
+                          borderBottomColor: colors.border,
+                          borderLeftWidth: 2,
+                          borderLeftColor: colors.accent,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                            待提交行内意见 · {side === "left" ? "旧版本" : "新版本"}第 {number} 行
+                          </Text>
+                          <View style={{ flexDirection: "row", gap: 4 }}>
+                            <ActionButton theme={theme} small subtle label="编辑" disabled={busy || !isOpen || moveHint || Boolean(current.lineBody.trim())}
+                              onPress={() => startMove(current.comments.indexOf(comment), true)} />
+                            <ActionButton theme={theme} small subtle icon="Trash2" label="移除" disabled={busy || moveHint}
+                              onPress={() => removeComment(current.comments.indexOf(comment))} />
+                          </View>
+                        </View>
+                        <Text selectable style={{ color: colors.foreground, fontSize: 12.5, lineHeight: 18 }}>{comment.body}</Text>
+                      </View>
+                    ))}
+                  </View>
+                );
+              })}
+              {current.lineLimit < lines.length ? (
+                <View style={{
+                  padding: 10,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                    已显示 {current.lineLimit} / {lines.length} 行
                   </Text>
-                  <Text style={{
-                    color: active ? colors.foreground : colors.foregroundMuted,
-                    fontSize: 12,
-                    fontFamily: monoFont,
-                    fontWeight: active ? "600" : "400",
-                  }}>
-                    {entry.path}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        )}
+                  <ActionButton
+                    theme={theme}
+                    small
+                    label="显示更多"
+                    onPress={() => update({ lineLimit: current.lineLimit + 160 })}
+                  />
+                </View>
+              ) : null}
+            </SectionCard>
+          ) : null}
+          {file.isSuccess && file.data.truncated ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              差异过长，仅显示开头的完整行，可在 CNB 查看完整差异。
+            </Text>
+          ) : null}
+        </View>
       </View>
 
-      <PullError theme={theme} error={file.error?.message} retry={() => { void file.refetch(); }} />
-      {file.isFetching && <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>正在读取文件差异…</Text>}
-      {file.isSuccess && !lines.length && (
-        <View style={{
-          paddingHorizontal: 14,
-          paddingVertical: 12,
-          borderRadius: 9,
-          borderWidth: 1,
-          borderStyle: "dashed",
-          borderColor: colors.border,
-        }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>CNB 未返回此文件的文本差异。</Text>
-        </View>
-      )}
+      {!current.location && (moveHint || Boolean(current.lineBody.trim())) ? (
+        <Notice theme={theme} tone="info" message="请选择新的代码行，原意见会保留到保存时。"
+          action={<ActionButton theme={theme} small label="取消重选" onPress={cancelEdit} />} />
+      ) : null}
 
-      {/* Colored Diff Viewer */}
-      {lines.length > 0 && (
-        <SectionCard theme={theme}>
-          <View style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            backgroundColor: colors.surface1,
-            borderBottomWidth: 1,
-            borderBottomColor: colors.border,
-          }}>
-            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontFamily: monoFont, flex: 1 }}>
-              {path}
-            </Text>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-              {isOpen ? "点击代码行添加行内评论" : `${lines.length} 行`}
-            </Text>
-          </View>
-          {lines.slice(0, lineLimit).map((line, index) => {
-            const side = line.right !== null ? "right" : "left";
-            const number = line[side];
-            const selected = location?.revision === revision && location.path === path && location.line === number && location.side === side;
-            const isAdd = line.right !== null && line.left === null && line.text.startsWith("+");
-            const isDel = line.left !== null && line.right === null && line.text.startsWith("-");
-            const isHunk = line.text.startsWith("@@");
-            const rowBg = selected
-              ? (tintColor(colors.accent, 0.16) ?? colors.surface2)
-              : isAdd
-                ? (tintColor(colors.statusSuccess, 0.11) ?? colors.surface0)
-                : isDel
-                  ? (tintColor(colors.statusDanger, 0.1) ?? colors.surface0)
-                  : isHunk
-                    ? colors.surface2
-                    : colors.surface0;
-            const textColor = isHunk || number === null ? colors.foregroundMuted : colors.foreground;
+      {current.location && !staleLocation && current.location.path !== selectedPath && current.lineBody.trim() ? (
+        <Notice theme={theme} tone="info" message={`${current.location.path} 第 ${current.location.line} 行还有未暂存的意见。`}
+          action={<ActionButton theme={theme} small label="返回编辑" onPress={() => update({ path: current.location!.path })} />} />
+      ) : null}
 
-            return (
-              <Pressable
-                key={index}
-                accessibilityRole={number !== null && isOpen ? "button" : undefined}
-                accessibilityLabel={number !== null && isOpen ? `评论第 ${number} 行 ${line.text}` : undefined}
-                disabled={number === null || !isOpen || review.isPending}
-                onPress={() => { if (number !== null) setLocation({ path, side, line: number, revision }); }}
-                style={{
-                  backgroundColor: rowBg,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  flexDirection: "row",
-                  gap: 8,
-                  borderLeftWidth: selected ? 3 : 0,
-                  borderLeftColor: colors.accent,
-                }}
-              >
-                <Text style={{
-                  color: colors.foregroundMuted,
-                  width: 64,
-                  fontFamily: monoFont,
-                  fontSize: 11.5,
-                  textAlign: "right",
-                }}>
-                  {line.left ?? ""} {line.right ?? ""}
-                </Text>
-                <Text
-                  selectable={!isOpen || number === null}
-                  style={{
-                    color: textColor,
-                    fontFamily: monoFont,
-                    fontSize: 12,
-                    lineHeight: 17,
-                    flex: 1,
-                    flexShrink: 1,
-                  }}
-                >
-                  {line.text || " "}
-                </Text>
-              </Pressable>
-            );
-          })}
-          {lineLimit < lines.length && (
-            <View style={{
-              padding: 10,
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              backgroundColor: colors.surface1,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                已显示 {lineLimit} / {lines.length} 行
-              </Text>
-              <ActionButton theme={theme} label="显示更多" onPress={() => setLineLimit(lineLimit + 160)} />
-            </View>
-          )}
-        </SectionCard>
-      )}
-      {file.isSuccess && file.data.truncated && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-          差异过长，仅显示开头的完整行，可在 CNB 查看完整差异。
-        </Text>
-      )}
-
-      {/* Stale Revision Warning */}
-      {(staleLines || staleSummary || (location && location.revision !== revision)) && (
-        <View
-          accessibilityRole="alert"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 10,
-            borderRadius: 9,
-            borderWidth: 1,
-            borderColor: tintColor(colors.statusWarning, 0.3) ?? colors.statusWarning,
-            backgroundColor: tintColor(colors.statusWarning, 0.09) ?? colors.surface1,
-          }}
-        >
-          <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
-          <Text style={{ color: colors.foreground, fontSize: 12.5, flex: 1 }}>
-            PR 版本已变化，请复核总结并为旧版本的逐行评论重新选择位置。
-          </Text>
-        </View>
-      )}
-
-      {/* Inline Comment Editor */}
-      {(location || lineBody) && (
-        <SectionCard theme={theme} padding={12}>
-          <View style={{ gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-                {location && location.revision === revision
-                  ? `${location.path} · ${location.side === "left" ? "旧版本" : "新版本"}第 ${location.line} 行`
-                  : "请在当前差异中选择评论行"}
-              </Text>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                待提交 {comments.length}/20
-              </Text>
-            </View>
-            <PullInput
+      {staleLocation ? (
+        <Notice
+          theme={theme}
+          tone="warning"
+          message="选中的代码行属于旧版本差异，请在新版本差异中重新选择评论位置。"
+          action={(
+            <ActionButton
               theme={theme}
-              accessibilityLabel="逐行评论"
-              placeholder="输入针对该行的评审意见…"
-              value={lineBody}
-              onChangeText={setLineBody}
-              multiline
-              maxLength={5000}
-              editable={isOpen && !review.isPending}
+              small
+              label="取消选择"
+              onPress={cancelEdit}
             />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <ActionButton
-                theme={theme}
-                variant="primary"
-                icon="Plus"
-                label="加入评审"
-                disabled={!isOpen || !location || location.revision !== revision || !lineBody.trim() || comments.length >= 20 || review.isPending}
-                onPress={() => {
-                  if (location?.revision !== revision) return;
-                  setComments([...comments, { ...location, body: lineBody }]);
-                  setLocation(null);
-                  setLineBody("");
-                }}
-              />
-              <ActionButton
-                theme={theme}
-                label="取消编辑"
-                disabled={review.isPending}
-                onPress={() => { setLocation(null); setLineBody(""); }}
-              />
-            </View>
-          </View>
-        </SectionCard>
-      )}
+          )}
+        />
+      ) : null}
 
-      {/* Review Summary & Submit Card */}
-      {(isOpen || comments.length > 0 || Boolean(body)) && (
+      {(staleLines || staleSummary) ? (
+        <Notice
+          theme={theme}
+          tone="warning"
+          message="PR 版本已变化，请复核总结并为旧版本的逐行评论重新选择位置。"
+        />
+      ) : null}
+
+      {isOpen || current.comments.length > 0 || Boolean(current.body) ? (
         <SectionCard theme={theme} padding={14}>
           <View style={{ gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
               <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>提交评审</Text>
               <SegmentedTabs
                 theme={theme}
-                value={event}
+                value={current.event}
                 options={decisions}
-                disabled={!isOpen || review.isPending}
-                onChange={(value) => { setEvent(value); setSummaryRevision(revision); }}
+                disabled={!isOpen || busy}
+                onChange={(value) => update({ event: value, summaryRevision: staleSummary ? current.summaryRevision : revision })}
               />
             </View>
 
-            {comments.length > 0 && (
+            {current.comments.length > 0 ? (
               <View style={{ gap: 6 }}>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-                  已暂存 {comments.length} 条逐行评论
+                  已暂存 {current.comments.length} 条逐行评论
                 </Text>
-                {comments.map((comment, index) => (
+                {current.comments.filter((comment) => comment.revision !== revision).map((comment, index) => (
                   <View
-                    key={index}
+                    key={`${comment.path}:${comment.line}:${index}`}
                     style={{
                       padding: 10,
                       borderRadius: 8,
                       backgroundColor: colors.surface1,
                       borderWidth: 1,
-                      borderColor: colors.border,
+                      borderColor: tintColor(colors.statusWarning, 0.3) ?? colors.border,
                       gap: 6,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontFamily: monoFont, flex: 1 }}>
-                        {comment.path}:{comment.line}
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11.5, fontFamily: monoFont, flex: 1 }}>
+                        {comment.path}:{comment.line} · 旧版本位置
                       </Text>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        {comment.revision !== revision && (
-                          <ActionButton
-                            theme={theme}
-                            label="重选行"
-                            disabled={!isOpen || review.isPending || Boolean(lineBody.trim())}
-                            onPress={() => {
-                              selectFile(comment.path);
-                              setLocation(comment);
-                              setLineBody(comment.body);
-                              setComments(comments.filter((_, item) => item !== index));
-                            }}
-                          />
-                        )}
                         <ActionButton
                           theme={theme}
+                          small
+                          label="重选行"
+                          disabled={!isOpen || busy || moveHint || Boolean(current.lineBody.trim())}
+                          onPress={() => startMove(current.comments.indexOf(comment))}
+                        />
+                        <ActionButton
+                          theme={theme}
+                          small
+                          subtle
                           icon="Trash2"
                           label="移除"
-                          disabled={review.isPending}
-                          onPress={() => setComments(comments.filter((_, item) => item !== index))}
+                          disabled={busy || moveHint}
+                          onPress={() => removeComment(current.comments.indexOf(comment))}
                         />
                       </View>
                     </View>
                     <Text style={{ color: colors.foreground, fontSize: 12.5 }}>{comment.body}</Text>
                   </View>
                 ))}
+                {!staleLines ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                    当前版本的行内意见已显示在差异对应代码行下方。
+                  </Text>
+                ) : null}
               </View>
-            )}
+            ) : null}
 
-            <PullInput
-              theme={theme}
-              accessibilityLabel="评审总结"
-              placeholder="输入总体评审意见（批准时可留空）…"
-              multiline
-              maxLength={20000}
-              value={body}
-              onChangeText={(value) => { setBody(value); setSummaryRevision(revision); }}
-              editable={isOpen && !review.isPending}
-            />
+            <View style={{ gap: 5 }}>
+              <FieldLabel theme={theme} label="评审总结" />
+              <PullInput
+                theme={theme}
+                accessibilityLabel="评审总结"
+                placeholder="输入总体评审意见（批准时可留空）…"
+                multiline
+                maxLength={20000}
+                value={current.body}
+                onChangeText={(value) => update({ body: value, summaryRevision: staleSummary ? current.summaryRevision : revision })}
+                editable={isOpen && !busy}
+              />
+            </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
               {staleSummary ? (
                 <ActionButton
                   theme={theme}
+                  small
                   label={`已复核总结 (${snapshot.head.slice(0, 8)})`}
-                  disabled={!isOpen || review.isPending}
-                  onPress={() => setSummaryRevision(revision)}
+                  disabled={!isOpen || busy}
+                  onPress={() => update({ summaryRevision: revision })}
                 />
               ) : (
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
-                  提交至 CNB · {snapshot.head.slice(0, 8)}
+                  提交至 CNB · {snapshot.head.slice(0, 8)} → {snapshot.base.slice(0, 8)}
                 </Text>
               )}
               <ActionButton
                 theme={theme}
                 variant="primary"
                 icon="Check"
-                label={review.isPending ? "提交中" : "提交评审"}
+                label={busy ? "提交中" : "提交评审"}
                 disabled={!canSubmit}
                 onPress={submitDraft}
               />
             </View>
           </View>
         </SectionCard>
-      )}
+      ) : null}
 
-      {review.isSuccess && (
-        <View style={{ alignSelf: "flex-start" }}>
+      {review.isSuccess && current.comments.length === 0 && !current.body.trim() && current.event === "comment" ? (
+        <View style={{ flexDirection: "row" }}>
           <StatusPill theme={theme} label="评审已提交到 CNB" tone="success" dot />
         </View>
-      )}
-      <PullError theme={theme} error={review.error?.message} />
+      ) : null}
+      <PullError theme={theme} error={current.attempt?.error} />
     </View>
   );
 }

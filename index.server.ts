@@ -1,14 +1,20 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  activity, autoSync, changeShareUrl, connection, createIssueWorkspace, getItem, inboxIssue, inspectRepository, issueAction, issueKey,
-  listItems, preferences, searchIssues, shareKey, workspaceContext,
+  activity, attachmentItem, attachmentPage, autoSync, changeShareUrl, connection, createIssueWorkspace, getItem, inboxIssue, inspectRepository, issueAction, issueComments,
+  hasCnbRemote, issueKey, listItems, postIssueComment, preferences, searchIssues, shareKey, workspaceContext,
 } from "./shared/cnb";
-import { cnb, issueText, parseIssueUrl, repoPath, resolveManualRepository, type Repository } from "./server/cnb";
+import { pullInboxPage } from "./shared/pulls";
+import { cnb, repoPath, requirePageAccount, resolveManualRepository, type Repository } from "./server/cnb";
+import { findAttachments, loadAttachment, readAttachmentPage, verifyAttachmentScope } from "./server/attachments";
+import { registerNewWorkspace } from "./server/new-workspace";
+import { resolveCnbLink } from "./shared/links";
+import { inboxRepositories, matchCnbLink } from "./server/inbox-repositories";
 import { cliAuth } from "./server/cli-auth";
+import { normalizeIssueComment, postIssueComment as postComment } from "./server/issue-comments";
 import { registerPulls } from "./server/pulls";
 import { activityPath, activityStatus, readActivityState, relatedWorkspaces, synchronizeActivity, workspaceShareUrl } from "./server/activity";
 import {
-  cnbRemotes, describe, findIssue, getWorkspace, issueMetadata, linkedWorkspace, matchesGitRepository,
+  cnbRemotes, describe, findIssue, getWorkspace, issueMetadata, issueOperation, linkedWorkspace, matchesGitRepository,
   selectGitRepository, startIssue, workspacePages,
   type Workspace,
 } from "./server/workspaces";
@@ -75,21 +81,79 @@ export default function contribute(server: PluginServerContext) {
     if (current !== expected) throw new Error("项目的 CNB 仓库已变化，请在 CNB 面板重新读取仓库");
   }
 
-  async function inboxTarget(projectId: string, repository: string, { paseo }: PluginHandlerContext) {
-    const [{ projects }, catalog, client] = await Promise.all([readPreferences(), paseo.projects.list(), api()]);
-    const project = catalog.projects.find((entry) => entry.projectId === projectId);
+  async function lookupProject(projectId: string, { paseo }: PluginHandlerContext) {
+    const { projects } = await paseo.projects.list();
+    return projects.find((entry) => entry.projectId === projectId);
+  }
+
+  async function projectTarget(projectId: string, context: PluginHandlerContext) {
+    const [{ projects }, project, client] = await Promise.all([readPreferences(), lookupProject(projectId, context), api()]);
     const repo = await selectedRepository(project, projects[projectId], async () => client);
-    if (!repo) throw new Error("项目的 CNB 仓库已变化，请刷新待办");
-    requireRepository(repo.path, repository);
+    if (!repo) throw new Error("项目的 CNB 仓库已变化，请重新选择仓库");
     return { project, repo, client };
   }
 
-  async function related(context: PluginHandlerContext, workspace: Workspace, repo: Repository, resource: "issues" | "pulls", number: string) {
+  async function inboxTarget(projectId: string, repository: string, context: PluginHandlerContext) {
+    const target = await projectTarget(projectId, context);
+    requireRepository(target.repo.path, repository);
+    return target;
+  }
+
+  async function related(context: PluginHandlerContext, workspace: Pick<Workspace, "projectId">, repo: Repository, resource: "issues" | "pulls", number: string) {
     const state = await readActivityState(activityPath(await daemonId(context), workspace.projectId, repo.id));
     return relatedWorkspaces(state, { resource, number }, (id) => context.paseo.workspaces.ref(id).refresh());
   }
 
+  async function commentTarget(
+    input: ({ scope: "project"; projectId: string } | { scope: "workspace"; workspaceId: string })
+      & { repository: string; repositoryId: string },
+    context: PluginHandlerContext,
+  ) {
+    if (input.scope === "workspace") {
+      const { repo, getClient } = await target(input.workspaceId, context);
+      requireRepository(repo.path, input.repository);
+      requireRepository(repo.id, input.repositoryId);
+      return { repo, client: await getClient() };
+    }
+    const { repo, client } = await inboxTarget(input.projectId, input.repository, context);
+    requireRepository(repo.id, input.repositoryId);
+    return { repo, client };
+  }
+
   registerPulls(server, { api, target, readPreferences, serial, related });
+  registerNewWorkspace(server, async (projectId, context) => {
+    const target = await projectTarget(projectId, context);
+    if (!target.project) throw new Error("项目已不可用，请重新选择项目");
+    return target;
+  });
+
+  server.handle(resolveCnbLink, async ({ repository, username, workspaceId }, { paseo }) => {
+    try {
+      const [{ projects }, client] = await Promise.all([readPreferences(), api()]);
+      await requirePageAccount(client, username);
+      const result = matchCnbLink(repository, await inboxRepositories(paseo, projects, client, workspaceId));
+      console.info("cnb.link.resolved", { repository, matched: Boolean(result.match), ...result.match, discoveryFailures: result.discoveryFailures });
+      return result;
+    } catch (error) {
+      console.error("cnb.link.failed", { repository });
+      throw error;
+    }
+  });
+
+  server.handle(pullInboxPage, async (input, context) => {
+    const { projectId, repository, repositoryId, kind, page } = input;
+    try {
+      const { repo, client } = await inboxTarget(projectId, repository, context);
+      requireRepository(repo.id, repositoryId);
+      await requirePageAccount(client, input.username);
+      const result = await client.inbox(repo, kind, input.username, page);
+      console.info("cnb.inbox.page", { projectId, repositoryId, kind, page, count: result.items.length, more: result.more });
+      return result;
+    } catch (error) {
+      console.error("cnb.inbox.page.failed", { projectId, repositoryId, kind, page });
+      throw error;
+    }
+  });
 
   async function syncProject(projectId: string, repositoryId: string, context: PluginHandlerContext, retry: boolean) {
     return serial(`activity:${repositoryId}`, async () => {
@@ -204,16 +268,21 @@ export default function contribute(server: PluginServerContext) {
     return repo;
   });
 
-  server.handle(listItems, async ({ workspaceId, resource, page, keyword, repository }, context) => {
+  server.handle(listItems, async ({ workspaceId, resource, page, keyword, repository, repositoryId, username }, context) => {
     const { repo, getClient } = await target(workspaceId, context);
     requireRepository(repo.path, repository);
-    return (await getClient()).list(repo, resource, page, keyword);
+    if (repositoryId !== undefined) requireRepository(repo.id, repositoryId);
+    const client = await getClient();
+    await requirePageAccount(client, username);
+    return client.list(repo, resource, page, keyword);
   });
 
-  server.handle(getItem, async ({ workspaceId, resource, number, repository }, context) => {
+  server.handle(getItem, async ({ workspaceId, resource, number, repository, repositoryId, username }, context) => {
     const { workspace, repo, getClient } = await target(workspaceId, context);
     requireRepository(repo.path, repository);
+    if (repositoryId !== undefined) requireRepository(repo.id, repositoryId);
     const client = await getClient();
+    await requirePageAccount(client, username);
     const [item, linked, workspaces] = await Promise.all([
       client.item(repo, resource, number),
       findIssue(context.paseo, workspace.projectId, repo.id, number),
@@ -222,13 +291,17 @@ export default function contribute(server: PluginServerContext) {
     return { ...item, workspace: linked ? linkedWorkspace(linked) : null, related: workspaces };
   });
 
-  server.handle(inboxIssue, async ({ projectId, repository, number }, context) => {
+  server.handle(inboxIssue, async ({ projectId, repository, repositoryId, number, username }, context) => {
     const { project, repo, client } = await inboxTarget(projectId, repository, context);
-    const [issue, existing] = await Promise.all([
+    requireRepository(repo.id, repositoryId);
+    await requirePageAccount(client, username);
+    const [workspaces, issue, existing] = await Promise.all([
+      related(context, { projectId }, repo, "issues", number),
       client.item(repo, "issues", number), findIssue(context.paseo, projectId, repo.id, number),
     ]);
     const result = {
       ...issue, repositoryId: repo.id, workspace: existing ? linkedWorkspace(existing) : null,
+      related: workspaces, linkedBranch: existing ? issueMetadata(existing)?.branch ?? null : null,
       branches: [], base: null, workspaceError: null,
     };
     if (existing || issue.state !== "open") return result;
@@ -248,11 +321,14 @@ export default function contribute(server: PluginServerContext) {
     const { project, repo, client } = await inboxTarget(input.projectId, input.repository, context);
     requireRepository(repo.id, input.repositoryId);
     const existing = await findIssue(context.paseo, input.projectId, repo.id, input.number);
-    if (existing) return { workspace: linkedWorkspace(existing) };
+    if (existing && !input.provider) return { workspace: linkedWorkspace(existing) };
     if (project?.projectKind !== "git") throw new Error("创建工作区需要此项目的本地 Git 检出");
     const issue = await client.item(repo, "issues", input.number);
     if (issue.state !== "open") throw new Error("ISSUE 已关闭，请刷新待办");
-    return startIssue(context.paseo, project, null, repo, issue, input.base, null, client.repo, input.requestId);
+    if (existing && issueMetadata(existing)?.operation !== issueOperation(input.projectId, repo.id, input.number, input.requestId)) {
+      throw new Error("该 ISSUE 已关联其他工作区，请刷新后核对再启动 Agent");
+    }
+    return startIssue(context.paseo, project, existing, repo, issue, input.base, input.provider ?? null, client.repo, input.requestId);
   }));
 
   server.handle(issueAction, async (input, context) => {
@@ -277,6 +353,10 @@ export default function contribute(server: PluginServerContext) {
       const issue = await client.item(repo, "issues", input.number);
       const existing = await findIssue(paseo, workspace.projectId, repo.id, issue.number);
       if (input.action === "start") {
+        if (input.linkedOnly && (!existing || existing.id !== workspace.id || !current?.branch)) {
+          throw new Error("工作区的 ISSUE 关联已变化，请重新打开详情");
+        }
+        if (issue.state !== "open") throw new Error("ISSUE 已关闭，请刷新后重试");
         return startIssue(paseo, workspace, existing, repo, issue, input.base, input.provider, client.repo, input.requestId);
       }
       if (existing && existing.id !== workspace.id) throw new Error("此 ISSUE 已关联另一个工作区");
@@ -291,20 +371,52 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(searchIssues, async ({ query }) => {
-    const reference = parseIssueUrl(query);
-    if (!reference) return { items: [] };
+  server.handle(issueComments, async (input, context) => {
+    const { repo, client } = await commentTarget(input, context);
+    await requirePageAccount(client, input.username);
+    const items = await client.comments(repo, "issues", input.number, input.page);
+    return { items: items.map(normalizeIssueComment), more: items.length === 100 };
+  });
+
+  server.handle(postIssueComment, (input, context) => serial(`issue-comment:${input.repositoryId}:${input.number}`, async () => {
+    const { repo, client } = await commentTarget(input, context);
+    return postComment(client, repo, input.number, input.body, input.requestId, input.username);
+  }));
+
+  // Mounting a chat or workspace setup must not trigger CLI authentication or a CNB API request.
+  server.handle(hasCnbRemote, async (input, context) => {
+    const project = "workspaceId" in input
+      ? await getWorkspace(context.paseo, input.workspaceId)
+      : await lookupProject(input.projectId, context);
+    if (!project) throw new Error("项目已不可用，请重新选择项目");
+    return (await cnbRemotes(project)).length > 0;
+  });
+
+  server.handle(attachmentPage, async (input, context) => {
+    const { workspace, repo, getClient } = await target(input.workspaceId, context);
+    const client = await getClient();
+    await verifyAttachmentScope(client, repo, input);
+    const linked = issueMetadata(workspace);
+    const list = await readAttachmentPage(client, repo, input.query, input.page);
+    console.info("cnb.attachment.page", {
+      workspaceId: workspace.id, repositoryId: repo.id, page: input.page, count: list.items.length, more: list.more,
+    });
+    return { repository: repo, linkedNumber: linked?.repositoryId === repo.id ? linked.number : null, ...list };
+  });
+
+  server.handle(attachmentItem, async (input, context) => {
+    const { repo, getClient } = await target(input.workspaceId, context);
+    const client = await getClient();
+    await verifyAttachmentScope(client, repo, input);
+    const item = await loadAttachment(client, repo, input.number);
+    console.info("cnb.attachment.snapshot", { workspaceId: input.workspaceId, repositoryId: repo.id, number: input.number });
+    return item;
+  });
+
+  server.handle(searchIssues, async ({ query, username }, { paseo }) => {
     const client = await api();
-    const repo = await client.repo(reference.path);
-    const issue = await client.item(repo, "issues", reference.number);
-    return { items: [{
-      id: `${repo.id}:${issue.number}`,
-      identifier: `${repo.path}#${issue.number}`,
-      title: issue.title,
-      url: issue.url,
-      resourceType: "issue" as const,
-      text: issueText(issue),
-    }] };
+    await requirePageAccount(client, username);
+    return findAttachments(client, query, async () => inboxRepositories(paseo, (await readPreferences()).projects, client));
   });
 
   return () => {};
