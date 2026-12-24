@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -77,6 +77,12 @@ function directoryOf(path: string) {
   return index === -1 ? "" : path.slice(0, index);
 }
 
+const reviewedFiles = new Map<string, Record<string, boolean>>();
+
+function reviewedScope(snapshot: Snapshot) {
+  return `${snapshot.username ?? ""}:${snapshot.repository}:${snapshot.number}:${snapshot.head}:${snapshot.base}`;
+}
+
 export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact, refresh, draft, onDraftChange }: {
   snapshot: Snapshot;
   queryKey: readonly unknown[];
@@ -96,9 +102,26 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact
   const [internal, setInternal] = useState<ReviewDraft>(() => emptyReviewDraft(revision));
   const current = controlled ? (draft ?? emptyReviewDraft(revision)) : internal;
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const [fileFilter, setFileFilter] = useState("");
   const [width, setWidth] = useState(0);
   const narrow = compact || width < 600;
   const moveHint = current.moving !== undefined;
+  const scope = reviewedScope(snapshot);
+  const [reviewed, setReviewed] = useState<Record<string, boolean>>(() => ({ ...(reviewedFiles.get(scope) ?? {}) }));
+  useEffect(() => {
+    setReviewed({ ...(reviewedFiles.get(scope) ?? {}) });
+  }, [scope]);
+  function toggleReviewed(path: string) {
+    const next = { ...reviewed };
+    if (next[path]) delete next[path];
+    else next[path] = true;
+    reviewedFiles.set(scope, next);
+    if (reviewedFiles.size > 50) {
+      const oldest = reviewedFiles.keys().next().value;
+      if (oldest && oldest !== scope) reviewedFiles.delete(oldest);
+    }
+    setReviewed(next);
+  }
 
   function update(patch: Partial<ReviewDraft>) {
     const next = { ...current, ...patch };
@@ -193,7 +216,11 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact
     update({ comments, location: null, lineBody: "", moving: undefined });
   }
 
-  const directories = [...new Set(fileList.map((entry) => directoryOf(entry.path)))];
+  const filter = fileFilter.trim().toLowerCase();
+  const listedFiles = filter ? fileList.filter((entry) => entry.path.toLowerCase().includes(filter)) : fileList;
+  const directories = [...new Set(listedFiles.map((entry) => directoryOf(entry.path)))];
+  const reviewedCount = fileList.filter((entry) => reviewed[entry.path]).length;
+  const selectedReviewed = Boolean(reviewed[selectedPath]);
 
   function renderInlineEditor() {
     const location = current.location;
@@ -258,36 +285,55 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact
     <View style={{ gap: 12 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       <View style={{ flexDirection: narrow ? "column" : "row", alignItems: "stretch", gap: 10 }}>
         <View style={{ gap: 8, width: narrow ? undefined : Math.min(220, Math.round(width * 0.26)) }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
               变更文件{files.isSuccess ? ` (${fileList.length})` : ""}
             </Text>
+            {files.isSuccess && fileList.length > 0 ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+                已审阅 {reviewedCount}/{fileList.length}
+              </Text>
+            ) : null}
             {files.isFetching ? <SpinnerText theme={theme} text="加载中…" /> : null}
           </View>
           <PullError theme={theme} error={files.error?.message} retry={() => { void files.refetch(); }} />
           {files.isSuccess && fileList.length === 0 ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>此 PR 暂无变更文件。</Text>
           ) : null}
+          {files.isSuccess && fileList.length > 0 ? (
+            <PullInput
+              theme={theme}
+              accessibilityLabel="过滤变更文件"
+              placeholder="过滤文件路径…"
+              value={fileFilter}
+              onChangeText={setFileFilter}
+              style={{ minHeight: 30, paddingVertical: 4 }}
+            />
+          ) : null}
+          {files.isSuccess && fileList.length > 0 && listedFiles.length === 0 ? (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>没有匹配的文件。</Text>
+          ) : null}
 
-          {files.isSuccess && fileList.length > 0 && narrow ? (
+          {files.isSuccess && listedFiles.length > 0 && narrow ? (
             <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
               <SettingsSelect
                 label="变更文件"
                 value={selectedPath}
                 onValueChange={selectPath}
                 disabled={busy}
-                options={fileList.map((entry) => {
+                options={listedFiles.map((entry) => {
                   const meta = fileStatusMeta(entry.status, colors);
-                  return { value: entry.path, label: `${meta.badge} ${entry.path}` };
+                  const mark = reviewed[entry.path] ? "✓ " : "";
+                  return { value: entry.path, label: `${mark}${meta.badge} ${entry.path} (+${entry.additions} -${entry.deletions})` };
                 })}
               />
             </View>
           ) : null}
 
-          {files.isSuccess && fileList.length > 0 && !narrow ? (
+          {files.isSuccess && listedFiles.length > 0 && !narrow ? (
             <SectionCard theme={theme}>
               {directories.map((directory) => {
-                const entries = fileList.filter((entry) => directoryOf(entry.path) === directory);
+                const entries = listedFiles.filter((entry) => directoryOf(entry.path) === directory);
                 const collapsed = Boolean(collapsedDirs[directory]);
                 return (
                   <Fragment key={directory || "(root)"}>
@@ -317,43 +363,70 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact
                       const active = selectedPath === entry.path;
                       const meta = fileStatusMeta(entry.status, colors);
                       const commentCount = current.comments.filter((comment) => comment.path === entry.path).length;
+                      const checked = Boolean(reviewed[entry.path]);
                       return (
-                        <Pressable
+                        <View
                           key={entry.path}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: active }}
-                          disabled={busy}
-                          onPress={() => selectPath(entry.path)}
-                          style={({ pressed }) => ({
+                          style={{
                             flexDirection: "row",
                             alignItems: "center",
-                            gap: 7,
-                            paddingHorizontal: 11,
-                            paddingVertical: 7,
                             borderTopWidth: 1,
                             borderTopColor: colors.border,
-                            backgroundColor: active ? colors.surface1 : pressed ? colors.surface2 : colors.surface0,
-                          })}
+                            backgroundColor: active ? colors.surface1 : colors.surface0,
+                          }}
                         >
-                          <Text style={{ color: meta.color, fontSize: 11, fontWeight: "700", fontFamily: monoFont, width: 12 }}>
-                            {meta.badge}
-                          </Text>
-                          <Text numberOfLines={1} style={{
-                            color: active ? colors.foreground : colors.foregroundMuted,
-                            fontSize: 12,
-                            fontFamily: monoFont,
-                            fontWeight: active ? "600" : "400",
-                            flex: 1,
-                          }}>
-                            {directory ? entry.path.slice(directory.length + 1) : entry.path}
-                          </Text>
-                          {commentCount > 0 ? (
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                              <Icon name="MessageSquare" size={11} color={colors.foregroundMuted} />
-                              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{commentCount}</Text>
-                            </View>
-                          ) : null}
-                        </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            disabled={busy}
+                            onPress={() => selectPath(entry.path)}
+                            style={({ pressed }) => ({
+                              flex: 1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 7,
+                              paddingHorizontal: 11,
+                              paddingVertical: 7,
+                              backgroundColor: pressed ? colors.surface2 : "transparent",
+                            })}
+                          >
+                            <Text style={{ color: meta.color, fontSize: 11, fontWeight: "700", fontFamily: monoFont, width: 12 }}>
+                              {meta.badge}
+                            </Text>
+                            <Text numberOfLines={1} style={{
+                              color: active ? colors.foreground : colors.foregroundMuted,
+                              fontSize: 12,
+                              fontFamily: monoFont,
+                              fontWeight: active ? "600" : "400",
+                              flex: 1,
+                            }}>
+                              {directory ? entry.path.slice(directory.length + 1) : entry.path}
+                            </Text>
+                            <Text style={{ color: colors.statusSuccess, fontSize: 10.5, fontFamily: monoFont }}>
+                              +{entry.additions}
+                            </Text>
+                            <Text style={{ color: colors.statusDanger, fontSize: 10.5, fontFamily: monoFont }}>
+                              -{entry.deletions}
+                            </Text>
+                            {commentCount > 0 ? (
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                                <Icon name="MessageSquare" size={11} color={colors.foregroundMuted} />
+                                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{commentCount}</Text>
+                              </View>
+                            ) : null}
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked }}
+                            accessibilityLabel={`${checked ? "取消已审阅" : "标记已审阅"} ${entry.path}`}
+                            onPress={() => toggleReviewed(entry.path)}
+                            hitSlop={4}
+                            style={{ paddingHorizontal: 9, paddingVertical: 8 }}
+                          >
+                            <Icon name={checked ? "CheckCircle2" : "Circle"} size={14}
+                              color={checked ? colors.statusSuccess : colors.foregroundMuted} />
+                          </Pressable>
+                        </View>
                       );
                     })}
                   </Fragment>
@@ -395,6 +468,14 @@ export function PullReview({ snapshot, queryKey, theme, isOpen, visible, compact
                 <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, fontFamily: monoFont, flex: 1 }}>
                   {selectedPath}
                 </Text>
+                <ActionButton
+                  theme={theme}
+                  small
+                  subtle
+                  icon={selectedReviewed ? "CheckCircle2" : "Circle"}
+                  label={selectedReviewed ? "已审阅" : "标记已审阅"}
+                  onPress={() => toggleReviewed(selectedPath)}
+                />
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                   {isOpen ? "点击代码行添加行内评论" : `${lines.length} 行`}
                 </Text>

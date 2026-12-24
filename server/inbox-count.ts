@@ -6,6 +6,21 @@ import type { Paseo } from "./workspaces.ts";
 
 type Client = Pick<ReturnType<typeof cnb>, "account" | "repoWithCounts" | "inbox" | "repo">;
 
+async function countRelevant(client: Client, repo: Repository, kind: "assigned" | "review", username: string) {
+  const keys = new Set<string>();
+  let count = 0;
+  console.info("cnb.inbox.count.paginate", { repositoryId: repo.id, kind });
+  for (let page = 1; ; page++) {
+    const result = await client.inbox(repo, kind, username, page);
+    const key = result.pageKey ?? result.items.map((item) => item.number).join(",");
+    if (keys.has(key)) throw new Error("CNB 待办分页未返回新的开放事项，请重新统计");
+    keys.add(key);
+    count += result.items.length;
+    console.info("cnb.inbox.count.page", { repositoryId: repo.id, kind, page, more: result.more, count });
+    if (!result.more) return count;
+  }
+}
+
 async function countResource(client: Client, repo: Repository, kind: "issues" | "pulls", username: string) {
   const count = repo.openCounts?.[kind];
   if (count !== undefined) return count;
@@ -26,7 +41,7 @@ async function countResource(client: Client, repo: Repository, kind: "issues" | 
 }
 
 export async function countInbox(paseo: Paseo, projects: Record<string, Repository>, client: Client,
-  username: string): Promise<RpcOutput<typeof inboxCount>> {
+  username: string, scope: "all" | "relevant" = "all"): Promise<RpcOutput<typeof inboxCount>> {
   await requirePageAccount(client, username);
   // Share identical lookups for this invocation only. Discovery still checks every
   // project's saved ID and deduplicates aliases by the verified repository ID.
@@ -43,20 +58,28 @@ export async function countInbox(paseo: Paseo, projects: Record<string, Reposito
   for (let offset = 0; offset < candidates.length; offset += 4) {
     await Promise.all(candidates.slice(offset, offset + 4).map(async ({ repo, projectId }) => {
       try {
-        const issues = await countResource(client, repo, "issues", username);
-        const pulls = await countResource(client, repo, "pulls", username);
-        if (repo.openCounts?.issues === undefined || repo.openCounts.pulls === undefined) {
+        let subtotal: number;
+        if (scope === "relevant") {
+          const issues = await countRelevant(client, repo, "assigned", username);
+          const pulls = await countRelevant(client, repo, "review", username);
+          subtotal = issues + pulls;
+        } else {
+          const issues = await countResource(client, repo, "issues", username);
+          const pulls = await countResource(client, repo, "pulls", username);
+          subtotal = issues + pulls;
+        }
+        if (scope === "all" && (repo.openCounts?.issues === undefined || repo.openCounts.pulls === undefined)) {
           const current = await client.repo(repo.path);
           if (current.id !== repo.id || current.path !== repo.path) throw new Error("统计期间 CNB 仓库已变化，请重新统计");
         }
         // Never include half a repository if the second counter or a later page failed.
-        total += issues + pulls;
+        total += subtotal;
       } catch (error) {
         console.warn("cnb.inbox.count.repository.failed", { projectId, repositoryId: repo.id });
         failures.push({ title: repo.path, error: error instanceof Error ? error.message : String(error) });
       }
     }));
   }
-  console.info("cnb.inbox.count", { repositories: candidates.length, total, failures: failures.length });
+  console.info("cnb.inbox.count", { repositories: candidates.length, total, failures: failures.length, scope });
   return { total, failures };
 }

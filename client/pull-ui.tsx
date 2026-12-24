@@ -550,14 +550,13 @@ export type TriageItem = {
   draft?: boolean;
 };
 
-export function TriageRow({ item, resource, theme, compact, first, selected, external, onPress }: {
+export function TriageRow({ item, resource, theme, compact, first, selected, onPress }: {
   item: TriageItem;
   resource: "issues" | "pulls";
   theme: Theme;
   compact?: boolean;
   first: boolean;
   selected?: boolean;
-  external?: boolean;
   onPress(): void;
 }) {
   const colors = theme.colors;
@@ -574,7 +573,7 @@ export function TriageRow({ item, resource, theme, compact, first, selected, ext
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected: Boolean(selected) }}
-      accessibilityLabel={`#${item.number} ${item.title}${external ? "，在 CNB 打开" : ""}`}
+      accessibilityLabel={`#${item.number} ${item.title}`}
       onPress={onPress}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -655,21 +654,7 @@ export function TriageRow({ item, resource, theme, compact, first, selected, ext
             <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{item.commentCount}</Text>
           </View>
         ) : null}
-        {external ? (
-          <View style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 3,
-            paddingHorizontal: 6,
-            paddingVertical: 2,
-            borderRadius: 5,
-            borderWidth: 1,
-            borderColor: colors.border,
-          }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>CNB</Text>
-            <Icon name="ExternalLink" size={11} color={colors.foregroundMuted} />
-          </View>
-        ) : !compact ? (
+        {!compact ? (
           <Icon name="ChevronRight" size={14} color={selected ? colors.foreground : colors.foregroundMuted} />
         ) : null}
       </View>

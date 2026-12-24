@@ -127,6 +127,9 @@ export function ConnectionSettings({ theme, host }: PluginSurfaceProps) {
             <SettingsSwitch label="显示近期 CNB 链接" hint="读取近期消息，在输入框上方显示 ISSUE 和 PR 快捷入口。"
               value={links.values.chatLinks} disabled={links.saving}
               onValueChange={(chatLinks) => void links.save({ ...links.values, chatLinks }, links.revision)} />
+            <SettingsSwitch label="侧栏待办角标只统计与我相关" hint="分配给我的开放 ISSUE 和待我评审的 PR；关闭后统计全部开放 ISSUE 和 PR。"
+              value={links.values.relevantBadge} disabled={links.saving}
+              onValueChange={(relevantBadge) => void links.save({ ...links.values, relevantBadge }, links.revision)} />
             {Platform.OS === "web" ? (
               <SettingsSwitch label="单击聊天链接打开 CNB 插件" hint="单击聊天正文中的 CNB PR 或 ISSUE 链接查看详情。点悬浮卡片上的 ↗ 仍可打开网页。"
                 value={links.values.directChatLinks} disabled={links.saving}

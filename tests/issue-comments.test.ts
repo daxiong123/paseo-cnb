@@ -36,6 +36,35 @@ test("item detail returns list metadata alongside body", async () => {
   }]);
 });
 
+test("issue updates send verified assignees, state and labels and read them back", async () => {
+  const detail = {
+    number: "42", title: "修复", state: "open", body: "",
+    assignees: [{ username: "mel", nickname: "Mel" }],
+  };
+  const calls: { method?: string; pathname: string; body: unknown }[] = [];
+  const client = cnb("fixture", async (value, init) => {
+    const url = new URL(String(value));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method: init?.method, pathname: url.pathname, body });
+    if (url.pathname === "/team/sub/repo/-/issues/42" && init?.method === "PATCH") {
+      return Response.json({ ...detail, state: body.state });
+    }
+    if (url.pathname === "/team/sub/repo/-/issues/42/assignees") return Response.json(detail);
+    if (url.pathname === "/team/sub/repo/-/issues/42/labels") return Response.json({});
+    throw new Error(`Unexpected route ${url.pathname}`);
+  });
+  assert.equal((await client.setIssueState(repository, "42", "closed")).state, "closed");
+  assert.deepEqual((await client.addIssueAssignees(repository, "42", ["mel"])).assignees, detail.assignees);
+  await client.removeIssueAssignees(repository, "42", ["mel"]);
+  await client.setIssueLabels(repository, "42", ["bug", "P1"]);
+  assert.deepEqual(calls, [
+    { method: "PATCH", pathname: "/team/sub/repo/-/issues/42", body: { state: "closed", state_reason: "completed" } },
+    { method: "POST", pathname: "/team/sub/repo/-/issues/42/assignees", body: { assignees: ["mel"] } },
+    { method: "DELETE", pathname: "/team/sub/repo/-/issues/42/assignees", body: { assignees: ["mel"] } },
+    { method: "PUT", pathname: "/team/sub/repo/-/issues/42/labels", body: { labels: ["bug", "P1"] } },
+  ]);
+});
+
 test("invalid comment metadata reports the failing response fields", async () => {
   const client = cnb("fixture", async () => Response.json([{
     id: "", body: "第一条", author: { username: "linxiao" }, created_at: 123,

@@ -560,6 +560,7 @@ function RepositoryPanel(props: Panel & {
                       updatedAt: detail.data.updatedAt,
                       labels: detail.data.labels,
                       commentCount: detail.data.commentCount,
+                      assignees: detail.data.assignees,
                       workspace: detail.data.workspace,
                       related: detail.data.related,
                       branches: context.branches,
@@ -591,7 +592,7 @@ function RepositoryPanel(props: Panel & {
               <PullDetail
                 key={`${repositoryId}:${selected}`}
                 {...props}
-                target={{ workspaceId, repository, repositoryId, number: number.parse(selected) }}
+                target={{ projectId: context.projectId, workspaceId, repository, repositoryId, number: number.parse(selected) }}
                 {...review}
               />
             )}

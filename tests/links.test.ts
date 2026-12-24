@@ -106,8 +106,10 @@ test("link resolution prefers a matching live workspace across pages but never t
 test("old settings preserve pairing, automation and shortcut preferences without taking over chat links", () => {
   const existing = { projects: { project: repo }, automation: { project: { repositoryId: repo.id, since: 123 } } };
   const initial = preferences.schema.parse(existing);
-  assert.deepEqual(initial, { ...existing, chatLinks: true, preferPluginLinks: true, directChatLinks: false });
-  const disabled = { ...existing, preferPluginLinks: false, chatLinks: false };
+  assert.deepEqual(initial, {
+    ...existing, chatLinks: true, preferPluginLinks: true, directChatLinks: false, relevantBadge: true, startBases: {},
+  });
+  const disabled = { ...initial, preferPluginLinks: false, chatLinks: false };
   assert.deepEqual(preferences.schema.parse(disabled), { ...disabled, directChatLinks: false });
   for (const values of [initial, disabled, { ...initial, chatLinks: false }, { ...initial, preferPluginLinks: false }]) {
     const enabled = preferences.schema.parse({ ...values, directChatLinks: true });

@@ -158,6 +158,7 @@ test("retries Agent creation using the same worktree and operation key", async (
     let created: Workspace | null = null;
     let worktreeCalls = 0;
     const agentKeys: string[] = [];
+    const agentConfigs: unknown[] = [];
     let agentReady = false;
     let firstTurnFailed = false;
     let resent = 0;
@@ -176,8 +177,12 @@ test("retries Agent creation using the same worktree and operation key", async (
         ref(workspaceId: string) {
           assert.equal(workspaceId, "created");
           return { refresh: async () => created, agents: {
-            async create({ idempotencyKey, prompt, labels }: { idempotencyKey: string; prompt: string; labels: Record<string, string> }) {
+            async create({ idempotencyKey, prompt, labels, config }: {
+              idempotencyKey: string; prompt: string; labels: Record<string, string>;
+              config: { provider: string; thinkingOptionId?: string; modeId?: string; options?: Record<string, unknown> };
+            }) {
               assert.equal(labels["better-paseo-cnb.operation"], agentLabel);
+              agentConfigs.push(config);
               agentKeys.push(idempotencyKey);
               assert.match(prompt, /External text/);
               if (agentKeys.length === 1) throw new Error("Synthetic startup error");
@@ -204,8 +209,14 @@ test("retries Agent creation using the same worktree and operation key", async (
         },
       },
     } as unknown as Parameters<typeof startIssue>[0];
-    const start = (existing: Workspace | null) => startIssue(paseo, workspace, existing, repository, issue, "main", "test/model", load, requestId);
-    await assert.rejects(start(null), /工作区 created.*Synthetic startup error/);
+    const start = (existing: Workspace | null, thinkingOptionId: string | null = null,
+      modeId: string | null = null, providerOptions: Record<string, unknown> | null = null) =>
+      startIssue(paseo, workspace, existing, repository, issue, "main", "test/model", load, requestId,
+        thinkingOptionId, modeId, providerOptions);
+    await assert.rejects(start(null, "high", "full-access", { fast_mode: true }), /工作区 created.*Synthetic startup error/);
+    assert.deepEqual(agentConfigs[0], {
+      provider: "test/model", thinkingOptionId: "high", modeId: "full-access", options: { fast_mode: true },
+    });
     assert.ok(created);
     const worktree = join(directory, "created");
     git("-C", worktree, "switch", "-c", "other-task");
@@ -213,6 +224,7 @@ test("retries Agent creation using the same worktree and operation key", async (
     assert.equal(agentKeys.length, 1);
     git("-C", worktree, "switch", "-");
     assert.equal((await start(created)).agentId, "agent");
+    assert.deepEqual(agentConfigs[1], { provider: "test/model" });
     assert.equal((await start(created)).agentId, "agent");
     assert.equal(worktreeCalls, 1);
     assert.equal(agentKeys.length, 2);

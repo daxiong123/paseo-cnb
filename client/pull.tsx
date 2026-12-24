@@ -1,15 +1,18 @@
 import { CnbMarkdown } from "./cnb-links";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import { useComposers, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, SettingsSelect } from "@getpaseo/plugin/client/ui";
-import { failed, openPullWorktree, pullBuilds, pullChecks, pullDraft, pullFeedback, pullOverview, pullStages, requestNpc } from "../shared/pulls";
+import { newRequestId } from "../shared/cnb";
+import {
+  failed, openPullWorktree, pullBuilds, pullChecks, pullComment, pullDraft, pullFeedback, pullOverview, pullStages, requestNpc,
+} from "../shared/pulls";
 import { canRetainPages, localizeState, tintColor } from "./inbox-helpers";
 import {
-  ActionButton, Avatar, BranchChip, DetailHeading, FieldLabel, IconButton, monoFont, Notice, PullError, PullInput, SectionCard, SegmentedTabs,
-  SpinnerText, StatusPill, type Theme,
+  ActionButton, Avatar, BranchChip, DetailHeading, FieldLabel, IconButton, LabelTag, monoFont, Notice, PullError, PullInput, SectionCard,
+  SegmentedTabs, SpinnerText, StatusPill, type Theme,
 } from "./pull-ui";
 import { usePageRequest } from "./settings";
 import { PullReview, type ReviewDraft } from "./pull-review";
@@ -52,13 +55,15 @@ const mergeableLabels: Record<string, string> = {
   "no-merge-base": "无共同基准",
 };
 
-const reviewStateLabels: Record<string, { label: string; tone: "success" | "danger" | "muted" }> = {
+const reviewStateLabels: Record<string, { label: string; tone: "success" | "danger" | "warning" | "muted" }> = {
   approved: { label: "已批准", tone: "success" },
   approve: { label: "已批准", tone: "success" },
   changes_requested: { label: "请求修改", tone: "danger" },
   request_changes: { label: "请求修改", tone: "danger" },
   commented: { label: "评论", tone: "muted" },
   comment: { label: "评论", tone: "muted" },
+  pending: { label: "待评审", tone: "warning" },
+  dismissed: { label: "已忽略", tone: "muted" },
 };
 
 function checkStateTone(state: string): "success" | "danger" | "warning" | "muted" {
@@ -95,14 +100,14 @@ export function useReviewDrafts() {
 }
 
 export function PullDetail({ target: destination, host, theme, navigation, layout, drafts, onDraftChange }: PluginSurfaceProps & {
-  target: Target & { repositoryId: string };
+  target: Target & { projectId: string; repositoryId: string };
 } & ReturnType<typeof useReviewDrafts>) {
   const { username, request } = usePageRequest();
   const target = { ...destination, username };
   const [tab, setTab] = useState<Tab>("overview");
   const get = useRpc(pullOverview);
   const cache = useQueryClient();
-  const key = ["cnb", host.id, target.workspaceId, "pull", target.repository, target.number, target.repositoryId, username] as const;
+  const key = ["cnb", host.id, "pull", target.projectId, target.repositoryId, target.number, target.workspaceId ?? "", username] as const;
   const draftKey = JSON.stringify(key);
   const query = useQuery({
     queryKey: key,
@@ -113,7 +118,9 @@ export function PullDetail({ target: destination, host, theme, navigation, layou
   const pr = query.isSuccess ? query.data : undefined;
   async function refresh() {
     await cache.invalidateQueries({ queryKey: key });
-    await cache.invalidateQueries({ queryKey: ["cnb", host.id, target.workspaceId, "current-pull"] });
+    if (target.workspaceId) {
+      await cache.invalidateQueries({ queryKey: ["cnb", host.id, target.workspaceId, "current-pull"] });
+    }
     await cache.invalidateQueries({ queryKey: ["cnb", host.id, "inbox"] });
   }
   const colors = theme.colors;
@@ -200,6 +207,7 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
     ? `${pr.head.branch} → ${pr.base.branch}`
     : `${pr.head.path}:${pr.head.branch} → ${pr.base.branch}`;
   const linkedWorkspaces = pr.workspaces.filter((workspace) => workspace.id !== target.workspaceId);
+  const [commentDraft, setCommentDraft] = useState<PullCommentDraft>({ body: "" });
   const draftOpen = draft.isPending || draft.isError || draft.isSuccess;
   function retryDraft() {
     const input = draft.variables;
@@ -248,7 +256,14 @@ function PullRevision({ pr, target, theme, navigation, queryKey, refresh, fetchi
         />
       ) : null}
       {tab === "checks" ? <Checks {...props} draftInput={draft.variables} /> : null}
-      {tab === "feedback" ? <Feedback {...props} /> : null}
+      {tab === "feedback" ? (
+        <Feedback
+          {...props}
+          open={pr.state === "open"}
+          comment={commentDraft}
+          onCommentChange={setCommentDraft}
+        />
+      ) : null}
       {tab === "actions" ? (
         <PullActions
           snapshot={snapshot}
@@ -320,6 +335,41 @@ function Overview({ pr, theme, navigation, blocked, linkedWorkspaces }: {
           </View>
         </View>
       </SectionCard>
+
+      <SectionCard theme={theme} padding={14}>
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>评审人</Text>
+          {pr.reviewers.length > 0 ? pr.reviewers.map((reviewer, index) => {
+            const info = reviewStateLabels[reviewer.state.toLowerCase()] ?? { label: reviewer.state || "未知", tone: "muted" as const };
+            return (
+              <View key={`${reviewer.username}-${index}`} style={{
+                flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap",
+              }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Avatar theme={theme} name={reviewer.nickname ?? reviewer.username} size={20} />
+                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12.5 }}>
+                    {reviewer.nickname ?? reviewer.username}
+                  </Text>
+                </View>
+                <StatusPill theme={theme} label={info.label} tone={info.tone} />
+              </View>
+            );
+          }) : (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>暂无评审人</Text>
+          )}
+        </View>
+      </SectionCard>
+
+      {pr.labels.length > 0 ? (
+        <SectionCard theme={theme} padding={14}>
+          <View style={{ gap: 8 }}>
+            <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>标签</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              {pr.labels.map((label, index) => <LabelTag key={`${label.name}-${index}`} theme={theme} label={label} />)}
+            </View>
+          </View>
+        </SectionCard>
+      ) : null}
 
       <SectionCard theme={theme} padding={14}>
         <View style={{ gap: 8 }}>
@@ -678,25 +728,71 @@ function FailedBuilds({ theme, snapshot, queryKey, prepare, resetDraft, first, r
   );
 }
 
-function Feedback({ theme, snapshot, queryKey, prepare, resetDraft }: PageProps) {
+export type PullCommentDraft = {
+  body: string;
+  attempt?: { signature: string; id: string; pending: boolean; error?: string };
+};
+
+function Feedback({ theme, snapshot, queryKey, prepare, resetDraft, open, comment, onCommentChange }: PageProps & {
+  open: boolean;
+  comment: PullCommentDraft;
+  onCommentChange(draft: PullCommentDraft): void;
+}) {
   const read = useRpc(pullFeedback);
-  const [page, setPage] = useState(1);
+  const sendComment = useRpc(pullComment);
+  const { username, request } = usePageRequest();
   const colors = theme.colors;
-  const query = useQuery({
-    queryKey: [...queryKey, "feedback", page],
-    queryFn: () => read({ ...snapshot, page }),
+  const query = useInfiniteQuery({
+    queryKey: [...queryKey, "feedback"],
+    initialPageParam: 1,
+    queryFn: ({ pageParam }) => request((name) => read({ ...snapshot, page: pageParam, username: name })),
+    getNextPageParam: (last, _pages, lastPage) => last.more ? lastPage + 1 : undefined,
     retry: false,
   });
-  const data = query.isSuccess ? query.data : undefined;
   useEffect(() => {
-    if (query.error) resetDraft();
+    if (query.error && !query.data) resetDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query.error]);
+  }, [query.error, query.data]);
+  const retained = query.isFetchNextPageError && canRetainPages(query.error);
+  const pages = query.data && (!query.isFetchNextPageError || retained) ? query.data.pages : [];
+  const entries = useMemo(() => {
+    const seen = new Set<string>();
+    return pages.flatMap((page, index) => page.items
+      .filter((item) => { if (seen.has(item.id)) return false; seen.add(item.id); return true; })
+      .map((item) => ({ item, page: index + 1 })));
+  }, [pages]);
+  const failure = query.error?.message;
+  const post = useMutation({
+    mutationFn: (attempt: { body: string; id: string }) => sendComment({
+      ...snapshot, username, body: attempt.body, requestId: attempt.id,
+    }),
+    onError(cause, attempt) {
+      onCommentChange({
+        body: comment.body,
+        attempt: { signature: attempt.body, id: attempt.id, pending: false, error: cause.message },
+      });
+    },
+    async onSuccess() {
+      onCommentChange({ body: "" });
+      await query.refetch();
+    },
+  });
+  const busy = Boolean(comment.attempt?.pending) || post.isPending;
+  function submitComment() {
+    const body = comment.body.trim();
+    if (!body || !open || busy) return;
+    const id = comment.attempt?.signature === body ? comment.attempt.id : newRequestId();
+    onCommentChange({ body: comment.body, attempt: { signature: body, id, pending: true } });
+    post.mutate({ body, id });
+  }
+  const retry = retained
+    ? () => { void query.fetchNextPage(); }
+    : () => { void query.refetch(); };
   return (
     <View style={{ gap: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <Text style={{ color: colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
-          评审与评论 · 第 {page} 页
+          评审与评论{pages.length > 0 ? ` · 已加载 ${entries.length} 条` : ""}
         </Text>
         <ActionButton
           theme={theme}
@@ -708,9 +804,13 @@ function Feedback({ theme, snapshot, queryKey, prepare, resetDraft }: PageProps)
         />
       </View>
 
-      <PullError theme={theme} error={query.error?.message} retry={() => { void query.refetch(); }} />
-      {query.isFetching && !data ? <SpinnerText theme={theme} text="正在读取评审和评论…" /> : null}
-      {data && data.items.length === 0 ? (
+      <PullError
+        theme={theme}
+        error={pages.length === 0 ? failure : retained ? `加载更多反馈失败 · ${failure}` : undefined}
+        retry={query.isFetching ? undefined : retry}
+      />
+      {query.isLoading && !query.data ? <SpinnerText theme={theme} text="正在读取评审和评论…" /> : null}
+      {query.data && entries.length === 0 && !query.isFetching ? (
         <View style={{
           paddingHorizontal: 14,
           paddingVertical: 12,
@@ -719,10 +819,10 @@ function Feedback({ theme, snapshot, queryKey, prepare, resetDraft }: PageProps)
           borderStyle: "dashed",
           borderColor: colors.border,
         }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>此页暂无评审或评论。</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>暂无评审或评论。</Text>
         </View>
       ) : null}
-      {data ? data.items.map((item) => {
+      {entries.map(({ item, page }) => {
         const stateInfo = item.state ? reviewStateLabels[item.state.toLowerCase()] : undefined;
         return (
           <SectionCard key={item.id} theme={theme} padding={12}>
@@ -795,28 +895,55 @@ function Feedback({ theme, snapshot, queryKey, prepare, resetDraft }: PageProps)
             </View>
           </SectionCard>
         );
-      }) : null}
+      })}
 
-      {data && (page > 1 || data.more) ? (
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+      {query.hasNextPage && !query.isFetchingNextPage && !retained ? (
+        <View style={{ alignSelf: "flex-end" }}>
           <ActionButton
             theme={theme}
             small
-            icon="ChevronLeft"
-            label="上一页"
-            disabled={page <= 1}
-            onPress={() => setPage((value) => Math.max(1, value - 1))}
-          />
-          <ActionButton
-            theme={theme}
-            small
-            label="下一页"
-            trailingIcon="ChevronRight"
-            disabled={!data.more}
-            onPress={() => setPage((value) => value + 1)}
+            icon="ChevronDown"
+            label="加载更多反馈"
+            disabled={query.isFetching}
+            onPress={() => { void query.fetchNextPage(); }}
           />
         </View>
       ) : null}
+      {query.isFetchingNextPage ? (
+        <SpinnerText theme={theme} text={`正在读取反馈第 ${pages.length + 1} 页…`} />
+      ) : null}
+
+      {open ? (
+        <View style={{ gap: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border }}>
+          <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>发表评论</Text>
+          <PullInput
+            theme={theme}
+            accessibilityLabel="PR 评论"
+            placeholder="写下 PR 评论，支持 Markdown…"
+            multiline
+            maxLength={20000}
+            value={comment.body}
+            onChangeText={(value) => { if (!busy) onCommentChange({ body: value }); }}
+            editable={!busy}
+          />
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, flex: 1, minWidth: 140 }}>
+              将以 @{username} 的身份评论到 CNB
+            </Text>
+            <ActionButton
+              theme={theme}
+              variant="primary"
+              icon="Send"
+              label={busy ? "发布中" : comment.attempt?.error ? "重试评论" : "评论"}
+              disabled={!comment.body.trim() || busy}
+              onPress={submitComment}
+            />
+          </View>
+          <PullError theme={theme} error={comment.attempt?.error} />
+        </View>
+      ) : (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>已关闭的 PR 只能查看反馈。</Text>
+      )}
     </View>
   );
 }
@@ -916,6 +1043,7 @@ function PullActions({ snapshot, pr, theme, navigation, refresh, showFeedback }:
   });
   const sameRepo = pr.head.path === pr.base.path;
   const open = pr.state === "open";
+  const hasWorkspace = Boolean(snapshot.workspaceId);
   const colors = theme.colors;
   const busy = worktree.isPending || npc.isPending;
 
@@ -931,11 +1059,13 @@ function PullActions({ snapshot, pr, theme, navigation, refresh, showFeedback }:
               </View>
               <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
                 {sameRepo
-                  ? `检出源提交 ${pr.head.sha.slice(0, 12)}，以目标提交 ${pr.base.sha.slice(0, 12)} 作为固定比较基准。`
+                  ? hasWorkspace
+                    ? `检出源提交 ${pr.head.sha.slice(0, 12)}，以目标提交 ${pr.base.sha.slice(0, 12)} 作为固定比较基准。`
+                    : "独立评审工作区需要先在 Paseo 关联工作区；可直接在「文件与评审」查看差异并提交评审。"
                   : "Fork PR 可在「文件与评审」中直接评审；独立评审工作区仅支持同仓库 PR。"}
               </Text>
             </View>
-            {sameRepo ? (
+            {sameRepo && hasWorkspace ? (
               <ActionButton
                 theme={theme}
                 variant="primary"

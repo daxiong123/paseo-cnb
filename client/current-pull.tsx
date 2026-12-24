@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { openExternalUrl, useRpc, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { workspaceContext } from "../shared/cnb";
+import { Icon, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { repoOptions, workspaceContext } from "../shared/cnb";
 import { createPull, currentPull } from "../shared/pulls";
 import { localizeState } from "./inbox-helpers";
+import { usePageRequest } from "./settings";
 import {
   ActionButton, BranchChip, FieldLabel, monoFont, Notice, PullError, PullInput, SectionCard, SpinnerText, StatusPill,
 } from "./pull-ui";
@@ -216,14 +217,36 @@ function CreateForm({ theme, workspaceId, repository, branch, context, issue, on
   onCreated: (number: string) => Promise<void>;
 }) {
   const create = useRpc(createPull);
+  const readOptions = useRpc(repoOptions);
+  const { username } = usePageRequest();
   const colors = theme.colors;
   const targets = context.branches.filter((name) => name !== branch);
+  const repositoryId = context.repository?.id ?? "";
+  const initialBody = issue ? `关联 ISSUE ${issue.url}\n\n` : "";
   const [base, setBase] = useState(() =>
     targets.find((name) => ["main", "master", "develop"].includes(name)) ?? "");
   const [title, setTitle] = useState((issue?.title || branch).slice(0, 255));
-  const [body, setBody] = useState(issue ? `关联 ISSUE ${issue.url}\n\n` : "");
+  const [body, setBody] = useState(initialBody);
+  const [edited, setEdited] = useState(false);
+  const [draft, setDraft] = useState(false);
+  const [reviewers, setReviewers] = useState<string[]>([]);
+  const [labels, setLabels] = useState<string[]>([]);
+  const options = useQuery({
+    queryKey: ["cnb", "pull-create-options", workspaceId, repositoryId, repository, base.trim(), username],
+    queryFn: () => readOptions({
+      scope: "workspace", workspaceId, repository, repositoryId, username, base: base.trim(),
+    }),
+    enabled: Boolean(repositoryId && base.trim()),
+    retry: false,
+  });
+  const summary = options.data?.summary ?? "";
+  useEffect(() => {
+    if (!edited) setBody(`${initialBody}${summary}`);
+  }, [edited, initialBody, summary]);
   const mutation = useMutation({
-    mutationFn: () => create({ workspaceId, repository, branch, base: base.trim(), title, body }),
+    mutationFn: () => create({
+      workspaceId, repository, branch, base: base.trim(), title, body, draft, reviewers, labels,
+    }),
     onSuccess: (pr) => onCreated(pr.number),
   });
   const invalid = mutation.isPending || !title.trim() || !base.trim() || base.trim() === branch;
@@ -296,9 +319,24 @@ function CreateForm({ theme, workspaceId, repository, branch, context, issue, on
             onChangeText={setTitle}
             editable={!mutation.isPending}
           />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <ActionButton
+              theme={theme}
+              small
+              variant={draft ? "primary" : "default"}
+              subtle={!draft}
+              icon={draft ? "Check" : "Circle"}
+              label={draft ? "草稿（WIP）已开启" : "存为草稿（WIP）"}
+              disabled={mutation.isPending}
+              onPress={() => setDraft(!draft)}
+            />
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, flex: 1, minWidth: 160 }}>
+              草稿会在标题前加 [WIP]；可在 CNB 修改标题取消草稿。
+            </Text>
+          </View>
         </View>
         <View style={{ gap: 4 }}>
-          <FieldLabel theme={theme} label="PR 说明" hint="已关联 ISSUE 时会预填引用链接，可按需修改" />
+          <FieldLabel theme={theme} label="PR 说明" hint="已关联 ISSUE 时会预填引用链接，并附本地分支提交摘要" />
           <PullInput
             theme={theme}
             accessibilityLabel="PR 描述"
@@ -306,10 +344,75 @@ function CreateForm({ theme, workspaceId, repository, branch, context, issue, on
             multiline
             value={body}
             maxLength={20000}
-            onChangeText={setBody}
+            onChangeText={(value) => { setEdited(true); setBody(value); }}
             editable={!mutation.isPending}
           />
         </View>
+        {options.isFetching && !options.data ? (
+          <SpinnerText theme={theme} text="正在读取仓库成员与标签…" />
+        ) : null}
+        <PullError theme={theme} error={options.error?.message} retry={() => { void options.refetch(); }} />
+        {options.data ? (
+          <View style={{ gap: 8 }}>
+            <View style={{ gap: 4 }}>
+              <FieldLabel theme={theme} label="评审人" hint="最多 16 人；从仓库成员中选择" />
+              {reviewers.length > 0 ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {reviewers.map((name) => (
+                    <ActionButton key={name} theme={theme} small subtle icon="X" label={name}
+                      disabled={mutation.isPending}
+                      onPress={() => setReviewers((current) => current.filter((item) => item !== name))} />
+                  ))}
+                </View>
+              ) : null}
+              <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
+                <SettingsSelect
+                  label="添加评审人"
+                  value=""
+                  disabled={mutation.isPending || reviewers.length >= 16}
+                  onValueChange={(value) => {
+                    if (value && !reviewers.includes(value)) setReviewers((current) => [...current, value]);
+                  }}
+                  options={[
+                    { value: "", label: reviewers.length >= 16 ? "已达 16 人上限" : "选择仓库成员" },
+                    ...options.data.members.filter((member) => !reviewers.includes(member.username)).map((member) => ({
+                      value: member.username,
+                      label: member.nickname ? `${member.nickname} (@${member.username})` : `@${member.username}`,
+                    })),
+                  ]}
+                />
+              </View>
+            </View>
+            <View style={{ gap: 4 }}>
+              <FieldLabel theme={theme} label="标签" hint="最多 10 个" />
+              {labels.length > 0 ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {labels.map((name) => (
+                    <ActionButton key={name} theme={theme} small subtle icon="X" label={name}
+                      disabled={mutation.isPending}
+                      onPress={() => setLabels((current) => current.filter((item) => item !== name))} />
+                  ))}
+                </View>
+              ) : null}
+              <View style={{ borderRadius: 8, borderWidth: 1, borderColor: colors.border, overflow: "hidden" }}>
+                <SettingsSelect
+                  label="添加标签"
+                  value=""
+                  disabled={mutation.isPending || labels.length >= 10}
+                  onValueChange={(value) => {
+                    if (value && !labels.includes(value)) setLabels((current) => [...current, value]);
+                  }}
+                  options={[
+                    { value: "", label: labels.length >= 10 ? "已达 10 个上限" : "选择仓库标签" },
+                    ...options.data.labels.filter((label) => !labels.includes(label.name)).map((label) => ({
+                      value: label.name, label: label.name,
+                    })),
+                  ]}
+                />
+              </View>
+            </View>
+          </View>
+        ) : null}
 
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
           <ActionButton theme={theme} small label="取消" disabled={mutation.isPending} onPress={onCancel} />

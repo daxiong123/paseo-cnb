@@ -122,6 +122,9 @@ export async function startIssue(
   provider: string | null,
   load: LookupRepository,
   requestId: string,
+  thinkingOptionId: string | null = null,
+  modeId: string | null = null,
+  providerOptions: Record<string, unknown> | null = null,
 ) {
   const stored = existing && issueMetadata(existing);
   const operation = stored?.operation ?? issueOperation(source.projectId, repo.id, issue.number, existing ? undefined : requestId);
@@ -186,7 +189,12 @@ export async function startIssue(
       console.info("cnb.agent.initial-message.retried", { workspaceId, agentId: previousAgent.id, operation });
     }
     const agentId = previousAgent?.id ?? (await paseo.workspaces.ref(workspaceId).agents.create({
-      config: { provider },
+      config: {
+        provider,
+        ...(modeId ? { modeId } : {}),
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
+        ...(providerOptions && Object.keys(providerOptions).length ? { options: providerOptions } : {}),
+      },
       title,
       metadata: { [issueKey]: issueLink },
       labels: { "better-paseo-cnb.operation": operation },

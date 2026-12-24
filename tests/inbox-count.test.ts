@@ -28,8 +28,8 @@ function fixture(respond: (url: URL) => Response) {
     calls.push(url);
     return url.pathname === "/user" ? Response.json({ username: "alice" }) : respond(url);
   });
-  async function count(projects: Record<string, Repository>, username = "alice") {
-    return inboxCount.output.parse(await countInbox(paseo, projects, client, username));
+  async function count(projects: Record<string, Repository>, username = "alice", scope: "all" | "relevant" = "all") {
+    return inboxCount.output.parse(await countInbox(paseo, projects, client, username, scope));
   }
   return { count, calls, client };
 }
@@ -116,9 +116,41 @@ test("counting requires the verified account and does not accept arbitrary proje
   for (const input of [{}, { username: "" }, { username: "alice", projects: {} }, { username: "alice", kind: "review" }]) {
     assert.equal(inboxCount.input.safeParse(input).success, false);
   }
+  assert.equal(inboxCount.input.safeParse({ username: "alice", scope: "relevant" }).success, true);
+  assert.equal(inboxCount.input.safeParse({ username: "alice", scope: "other" }).success, false);
   const { count, calls } = fixture(() => repo(a, 100, 200));
   await assert.rejects(count({ a }, "other"), /账号已变化/);
   assert.deepEqual(calls.map((url) => url.pathname), ["/user"]);
+});
+
+test("relevant scope counts assigned issues and PRs awaiting review, including pages with no matching rows", async () => {
+  const prRow = (n: number) => ({ number: String(n), title: "PR", state: "open" });
+  const fullPrs = Array.from({ length: 20 }, (_, i) => prRow(100 + i));
+  const { count, calls } = fixture(({ pathname, searchParams }) => {
+    if (pathname === "/team/a") return repo(a, 50, 60);
+    if (pathname === "/team/a/-/issues") {
+      assert.equal(searchParams.get("assignees"), "alice");
+      assert.equal(searchParams.get("state"), "open");
+      return Response.json(searchParams.get("page") === "1" ? [row(1), row(2)] : []);
+    }
+    if (pathname === "/team/a/-/pulls") {
+      assert.equal(searchParams.get("reviewers"), "alice");
+      return Response.json(searchParams.get("page") === "1" ? fullPrs : [prRow(120)]);
+    }
+    const detail = /^\/team\/a\/-\/pulls\/(\d+)$/.exec(pathname);
+    if (detail) {
+      const number = Number(detail[1]);
+      return Response.json({
+        number: String(number), title: "PR", state: "open", is_wip: false,
+        head: { ref: "feature", sha: "a".repeat(40), repo: { path: a.path } },
+        base: { ref: "main", sha: "b".repeat(40), repo: { path: a.path } },
+        reviewers: [{ user: { username: "alice" }, review_state: number === 120 ? "pending" : "approved" }],
+      });
+    }
+    throw new Error(`unexpected ${pathname}`);
+  });
+  assert.deepEqual(await count({ a }, "alice", "relevant"), { total: 3, failures: [] });
+  assert.ok(calls.some((url) => url.pathname === "/team/a/-/pulls" && url.searchParams.get("page") === "2"));
 });
 
 test("the badge hides verified zero, marks partial counts and never exposes stale data on error", () => {

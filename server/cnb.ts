@@ -33,7 +33,12 @@ const account = z.object({ username: z.string().min(1) });
 const repo = z.object({ id: z.string().min(1), path: slug, web_url: z.url() });
 const openCount = z.number().int().nonnegative().optional();
 const countedRepo = repo.extend({ open_issue_count: openCount, open_pull_request_count: openCount });
-const detail = inboxRow.extend({ body: z.string().nullish() });
+const detail = inboxRow.extend({
+  body: z.string().nullish(),
+  assignees: z.array(z.object({ username: z.string().min(1), nickname: z.string().nullish() })).nullish(),
+});
+const repoLabel = z.object({ name: z.string().nullish(), color: z.string().nullish() });
+const member = z.object({ username: z.string().min(1).max(200), nickname: z.string().max(200).nullish() });
 const errorResponse = z.object({ message: z.string().optional(), error: z.string().optional() });
 const comment = z.object({
   id: z.string().min(1).max(200), body: z.string(),
@@ -54,6 +59,7 @@ export type Send = <T>(path: string, schema: z.ZodType<T>, options?: {
   body?: string;
   events?: boolean;
   empty?: boolean;
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 }) => Promise<T>;
 
 function parseEventJson(raw: string): unknown {
@@ -123,7 +129,7 @@ export function cnb(token: string, request = fetch) {
             authorization: `Bearer ${token}`, accept: "application/json",
             ...(options?.body ? { "content-type": "application/json" } : {}),
           },
-          method: options?.body ? "POST" : "GET",
+          method: options?.method ?? (options?.body ? "POST" : "GET"),
           body: options?.body,
           redirect: options?.events ? "manual" : "error",
           signal: controller.signal,
@@ -204,6 +210,26 @@ export function cnb(token: string, request = fetch) {
     return data;
   }
 
+  async function readPages<T>(path: string, schema: z.ZodType<T[]>): Promise<T[]> {
+    const items: T[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const batch = await send(`${path}?page=${page}&page_size=100`, schema);
+      items.push(...batch);
+      if (batch.length < 100) return items;
+    }
+    throw new Error("CNB 列表分页超过核对范围，请稍后重试");
+  }
+
+  async function updateIssue(repo: Repository, id: string, request: {
+    path: string; body: unknown; method: "POST" | "PUT" | "PATCH" | "DELETE";
+  }) {
+    const result = await send<z.infer<typeof detail>>(`/${repo.path}/-/${request.path}`, detail, {
+      method: request.method, body: JSON.stringify(request.body),
+    });
+    if (result.number !== id) throw new Error("CNB 返回了不同编号的 ISSUE");
+    return result;
+  }
+
   async function repository(path: string, counts: boolean): Promise<Repository> {
     let data = await readRepo(path, counts);
     if (data.path !== path) {
@@ -239,7 +265,29 @@ export function cnb(token: string, request = fetch) {
     async item(repo: Repository, resource: Resource, id: string) {
       const item = await send(`/${repo.path}/-/${resource}/${number.parse(id)}`, detail);
       if (item.number !== id) throw new Error("CNB 返回了不同编号的资源");
-      return { ...inboxEntry(repo, resource, item), body: item.body ?? "" };
+      return {
+        ...inboxEntry(repo, resource, item), body: item.body ?? "",
+        assignees: (item.assignees ?? []).map((assignee) => assignee.username),
+      };
+    },
+    repoLabels: (repo: Repository) => readPages(`/${repo.path}/-/labels`, z.array(repoLabel)),
+    repoMembers: (repo: Repository) => readPages(`/${repo.path}/-/members`, z.array(member)),
+    setIssueState(repo: Repository, id: string, state: "open" | "closed") {
+      return updateIssue(repo, id, {
+        path: `issues/${number.parse(id)}`, method: "PATCH",
+        body: { state, state_reason: state === "closed" ? "completed" : "reopened" },
+      });
+    },
+    addIssueAssignees(repo: Repository, id: string, assignees: string[]) {
+      return updateIssue(repo, id, { path: `issues/${number.parse(id)}/assignees`, method: "POST", body: { assignees } });
+    },
+    removeIssueAssignees(repo: Repository, id: string, assignees: string[]) {
+      return updateIssue(repo, id, { path: `issues/${number.parse(id)}/assignees`, method: "DELETE", body: { assignees } });
+    },
+    async setIssueLabels(repo: Repository, id: string, labels: string[]) {
+      await send(`/${repo.path}/-/issues/${number.parse(id)}/labels`, z.unknown(), {
+        method: "PUT", body: JSON.stringify({ labels }),
+      });
     },
     events(repo: Repository, bucket: string) {
       if (!/^\d{4}-\d{2}-\d{2}-\d{1,2}$/.test(bucket)) throw new Error("CNB 动态时间区间无效");

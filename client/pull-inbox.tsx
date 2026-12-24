@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import { openExternalUrl, useRpc, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, SettingsSelect, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useOpenCnbDetail } from "./cnb-links";
 import { parseCnbLink, cnbLinkTitle } from "../shared/links";
@@ -25,7 +25,7 @@ type InboxRepo = InboxData["repositories"][number];
 type InboxItem = InboxRepo["items"][number];
 
 type SelectedIssue = { resource: "issues"; repositoryId: string; projectId: string; repository: string; number: string; item?: InboxItem };
-type SelectedPull = { resource: "pulls"; repositoryId: string; repository: string; number: string; workspaceId?: string; item?: InboxItem };
+type SelectedPull = { resource: "pulls"; repositoryId: string; projectId: string; repository: string; number: string; workspaceId?: string; item?: InboxItem };
 type Selected = SelectedIssue | SelectedPull;
 
 const filters = [
@@ -44,9 +44,9 @@ const orders = [
 ] as const;
 
 function selection(repo: InboxRepo, item: InboxItem): Selected {
-  const common = { repository: repo.path, repositoryId: repo.id, number: item.number, item };
+  const common = { repository: repo.path, repositoryId: repo.id, projectId: repo.projectId, number: item.number, item };
   return item.resource === "issues"
-    ? { ...common, resource: "issues", projectId: repo.projectId }
+    ? { ...common, resource: "issues" }
     : { ...common, resource: "pulls", workspaceId: repo.workspaceId ?? undefined };
 }
 
@@ -324,7 +324,6 @@ function Inbox(props: PluginScreenProps) {
                       compact={compact}
                       first={index === 0}
                       selected={active?.repo.id === repo.id && active.item === item}
-                      external={item.resource === "pulls" && !repo.workspaceId}
                       onPress={() => openItem(repo, item)}
                     />
                   ))}
@@ -439,18 +438,19 @@ function Inbox(props: PluginScreenProps) {
               navigation={navigation}
               onChanged={refreshInbox}
             />
-          ) : selected.workspaceId ? (
+          ) : (
             <PullDetail
-              key={`${selected.workspaceId}:${selected.repository}:${selected.number}`}
-              target={{ workspaceId: selected.workspaceId, repositoryId: selected.repositoryId, repository: selected.repository, number: selected.number }}
+              key={`${selected.projectId}:${selected.repositoryId}:${selected.number}`}
+              target={{
+                projectId: selected.projectId, workspaceId: selected.workspaceId,
+                repositoryId: selected.repositoryId, repository: selected.repository, number: selected.number,
+              }}
               host={host}
               theme={theme}
               layout={layout}
               navigation={navigation}
               {...review}
             />
-          ) : (
-            <ExternalPullDetail theme={theme} item={item} repository={selected.repository} number={selected.number} />
           )}
         </ScrollView>
       </View>
@@ -536,61 +536,5 @@ export function InboxIssueDetail({ hostId, theme, selection, meta, navigation, o
       onChanged={onChanged}
       onRetry={() => { void query.refetch(); }}
     />
-  );
-}
-
-function ExternalPullDetail({ theme, item, repository, number }: {
-  theme: PluginScreenProps["theme"];
-  item?: InboxItem;
-  repository: string;
-  number: string;
-}) {
-  const [error, setError] = useState("");
-  const colors = theme.colors;
-  return (
-    <View style={{ gap: 12 }}>
-      <SectionCard theme={theme} padding={14}>
-        <View style={{ gap: 10 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Icon name="GitPullRequest" size={15} color={item?.draft ? colors.foregroundMuted : colors.accent} />
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontFamily: "monospace" }}>#{number}</Text>
-            {item?.state ? (
-              <StatusPill theme={theme} label={item.state === "open" ? "开放" : item.state} tone={item.state === "open" ? "success" : "muted"} dot />
-            ) : null}
-            {item?.draft ? <StatusPill theme={theme} label="草稿" tone="muted" /> : null}
-            {item?.labels?.map((label, index) => (
-              <StatusPill key={index} theme={theme} label={label.name} tone="muted" />
-            ))}
-          </View>
-          <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 17, lineHeight: 24 }}>
-            {item?.title ?? `CNB PR #${number}`}
-          </Text>
-          <Notice
-            theme={theme}
-            tone="info"
-            title="这个仓库暂无已关联的 Paseo 工作区"
-            message={`无法在面板中读取 ${repository} 的 PR 差异、检查或提交评审。请先在项目工作区完成 CNB 仓库配对，或直接在 CNB 查看。`}
-            action={(
-              <ActionButton
-                theme={theme}
-                small
-                variant="primary"
-                label="在 CNB 打开"
-                trailingIcon="ExternalLink"
-                disabled={!item?.url}
-                onPress={() => {
-                  if (!item?.url) return;
-                  setError("");
-                  void openExternalUrl(item.url).catch((failure: unknown) => setError(
-                    failure instanceof Error ? failure.message : String(failure),
-                  ));
-                }}
-              />
-            )}
-          />
-        </View>
-      </SectionCard>
-      <PullError theme={theme} error={error} />
-    </View>
   );
 }

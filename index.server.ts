@@ -1,7 +1,7 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   activity, attachmentItem, attachmentPage, autoSync, changeShareUrl, connection, createIssueWorkspace, getItem, inboxIssue, inspectRepository, issueAction, issueComments,
-  hasCnbRemote, issueKey, listItems, postIssueComment, preferences, searchIssues, shareKey, workspaceContext,
+  hasCnbRemote, issueKey, issueUpdate, listItems, postIssueComment, preferences, repoOptions, searchIssues, shareKey, workspaceContext,
 } from "./shared/cnb";
 import { pullInboxPage } from "./shared/pulls";
 import { cnb, repoPath, requirePageAccount, resolveManualRepository, type Repository } from "./server/cnb";
@@ -11,10 +11,11 @@ import { resolveCnbLink } from "./shared/links";
 import { inboxRepositories, matchCnbLink } from "./server/inbox-repositories";
 import { cliAuth } from "./server/cli-auth";
 import { normalizeIssueComment, postIssueComment as postComment } from "./server/issue-comments";
+import { normalizeLabels } from "./server/pull-api";
 import { registerPulls } from "./server/pulls";
 import { activityPath, activityStatus, readActivityState, relatedWorkspaces, synchronizeActivity, workspaceShareUrl } from "./server/activity";
 import {
-  cnbRemotes, describe, findIssue, getWorkspace, issueMetadata, issueOperation, linkedWorkspace, matchesGitRepository,
+  cnbRemotes, describe, findIssue, getWorkspace, git, issueMetadata, issueOperation, linkedWorkspace, matchesGitRepository,
   selectGitRepository, startIssue, workspacePages,
   type Workspace,
 } from "./server/workspaces";
@@ -120,7 +121,18 @@ export default function contribute(server: PluginServerContext) {
     return { repo, client };
   }
 
-  registerPulls(server, { api, target, readPreferences, serial, related });
+  async function scopedRepository(input: {
+    scope: "project" | "workspace"; projectId?: string; workspaceId?: string; repository: string; repositoryId: string;
+  }, context: PluginHandlerContext) {
+    if (input.scope === "workspace") {
+      if (!input.workspaceId) throw new Error("缺少工作区标识");
+      return commentTarget({ scope: "workspace", workspaceId: input.workspaceId, repository: input.repository, repositoryId: input.repositoryId }, context);
+    }
+    if (!input.projectId) throw new Error("缺少项目标识");
+    return commentTarget({ scope: "project", projectId: input.projectId, repository: input.repository, repositoryId: input.repositoryId }, context);
+  }
+
+  registerPulls(server, { api, target, projectTarget, readPreferences, serial, related });
   registerNewWorkspace(server, async (projectId, context) => {
     const target = await projectTarget(projectId, context);
     if (!target.project) throw new Error("项目已不可用，请重新选择项目");
@@ -328,7 +340,10 @@ export default function contribute(server: PluginServerContext) {
     if (existing && issueMetadata(existing)?.operation !== issueOperation(input.projectId, repo.id, input.number, input.requestId)) {
       throw new Error("该 ISSUE 已关联其他工作区，请刷新后核对再启动 Agent");
     }
-    return startIssue(context.paseo, project, existing, repo, issue, input.base, input.provider ?? null, client.repo, input.requestId);
+    return startIssue(
+      context.paseo, project, existing, repo, issue, input.base, input.provider ?? null,
+      client.repo, input.requestId, input.thinkingOptionId ?? null, input.modeId ?? null, input.providerOptions ?? null,
+    );
   }));
 
   server.handle(issueAction, async (input, context) => {
@@ -357,7 +372,10 @@ export default function contribute(server: PluginServerContext) {
           throw new Error("工作区的 ISSUE 关联已变化，请重新打开详情");
         }
         if (issue.state !== "open") throw new Error("ISSUE 已关闭，请刷新后重试");
-        return startIssue(paseo, workspace, existing, repo, issue, input.base, input.provider, client.repo, input.requestId);
+        return startIssue(
+          paseo, workspace, existing, repo, issue, input.base, input.provider,
+          client.repo, input.requestId, input.thinkingOptionId ?? null, input.modeId ?? null, input.providerOptions ?? null,
+        );
       }
       if (existing && existing.id !== workspace.id) throw new Error("此 ISSUE 已关联另一个工作区");
       if (current && !existing) throw new Error("当前工作区已关联其他 ISSUE，请先解除关联");
@@ -369,6 +387,47 @@ export default function contribute(server: PluginServerContext) {
       }
       return { workspace: linkedWorkspace(workspace) };
     });
+  });
+
+  server.handle(issueUpdate, async (input, context) => {
+    const { repo, client } = await scopedRepository(input, context);
+    await requirePageAccount(client, input.username);
+    if (input.action === "claim") await client.addIssueAssignees(repo, input.number, [input.username]);
+    else if (input.action === "unclaim") await client.removeIssueAssignees(repo, input.number, [input.username]);
+    else if (input.action === "close") await client.setIssueState(repo, input.number, "closed");
+    else if (input.action === "open") await client.setIssueState(repo, input.number, "open");
+    else await client.setIssueLabels(repo, input.number, input.labels ?? []);
+    const issue = await client.item(repo, "issues", input.number);
+    console.info("cnb.issue.update", { repositoryId: repo.id, number: input.number, action: input.action, username: input.username });
+    return issue;
+  });
+
+  server.handle(repoOptions, async (input, context) => {
+    const { repo, client } = await scopedRepository(input, context);
+    await requirePageAccount(client, input.username);
+    const [labels, members] = await Promise.all([client.repoLabels(repo), client.repoMembers(repo)]);
+    let summary = "";
+    if (input.scope === "workspace" && input.base) {
+      const workspace = await getWorkspace(context.paseo, input.workspaceId);
+      const { branch } = await describe(workspace);
+      if (branch) {
+        try {
+          const log = await git(workspace.workspaceDirectory ?? workspace.projectRootPath, [
+            "log", "--no-merges", "--format=- %s", `${input.base}..${branch}`,
+          ]);
+          summary = log.split("\n").slice(0, 20).join("\n").slice(0, 4000);
+        } catch {
+          console.warn("cnb.repo-options.summary.failed", { repositoryId: repo.id, base: input.base });
+        }
+      }
+    }
+    return {
+      labels: normalizeLabels(labels),
+      members: members.map(({ username, nickname }) => ({
+        username, ...(nickname?.trim() ? { nickname: nickname.trim() } : {}),
+      })),
+      summary,
+    };
   });
 
   server.handle(issueComments, async (input, context) => {

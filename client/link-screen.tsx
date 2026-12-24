@@ -63,14 +63,13 @@ function ResolvedDetail({ link, ...props }: PluginScreenProps & { link: CnbLink 
   const retry = () => { void query.refetch(); };
   if (query.isError) return <PullError theme={theme} error={query.error.message} retry={retry} />;
   const { match, discoveryFailures } = query.data;
-  if (!match || (link.resource === "pulls" && !match.workspaceId)) {
-    const missing = !match && discoveryFailures > 0;
+  if (!match) {
+    const missing = discoveryFailures > 0;
     return (
       <Notice theme={theme} tone="warning"
-        title={match ? "此 PR 缺少可用工作区" : missing ? "未能确认仓库配对" : "当前主机尚未配对此仓库"}
-        message={match ? "请为此项目打开一个工作区后重试，或在浏览器查看 PR。"
-          : (missing ? `有 ${discoveryFailures} 个项目未能完成识别，请在 CNB 待办查看错误。` : "")
-            + "请在对应工作区的 CNB 面板核对仓库配对，或在浏览器打开原页。"}
+        title={missing ? "未能确认仓库配对" : "当前主机尚未配对此仓库"}
+        message={(missing ? `有 ${discoveryFailures} 个项目未能完成识别，请在 CNB 待办查看错误。` : "")
+          + "请在对应工作区的 CNB 面板核对仓库配对，或在浏览器打开原页。"}
         action={<ActionButton theme={theme} small label="重新核对" icon="RefreshCw" onPress={retry} />} />
     );
   }
@@ -83,5 +82,8 @@ function ResolvedDetail({ link, ...props }: PluginScreenProps & { link: CnbLink 
       }} />
   );
   return <PullDetail {...props} {...review} key={match.repositoryId}
-    target={{ workspaceId: match.workspaceId!, repository, repositoryId: match.repositoryId, number }} />;
+    target={{
+      projectId: match.projectId, workspaceId: match.workspaceId ?? undefined,
+      repository, repositoryId: match.repositoryId, number,
+    }} />;
 }

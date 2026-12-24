@@ -1,12 +1,13 @@
 import { CnbMarkdown } from "./cnb-links";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useMemo, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
-import { useRpc, usePaseo, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, usePaseo, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
-  createIssueWorkspace, issueAction, issueComments, newRequestId, postIssueComment,
+  createIssueWorkspace, issueAction, issueComments, issueUpdate, newRequestId, postIssueComment, preferences, repoOptions,
 } from "../shared/cnb";
+import { readProviderCatalog, type ProviderChoice } from "./provider-options";
 import { usePageRequest } from "./settings";
 import { useIssueDraft } from "./issue-drafts";
 import { canRetainPages, formatRelativeTime, localizeState } from "./inbox-helpers";
@@ -33,6 +34,7 @@ export type IssueDetailIssue = {
   base: string | null;
   workspaceError: string | null;
   linkedBranch?: string | null;
+  assignees?: readonly string[];
 };
 
 export type IssueDetailMeta = {
@@ -69,6 +71,60 @@ function preferredBase(branches: readonly string[], base: string | null) {
   return conventional ?? branches[0] ?? "";
 }
 
+function ChoiceChips({ theme, label, value, options, disabled, onChange }: {
+  theme: Theme;
+  label: string;
+  value: string;
+  options: readonly { id: string; label: string; description?: string }[];
+  disabled?: boolean;
+  onChange(value: string): void;
+}) {
+  if (options.length === 0) return null;
+  const colors = theme.colors;
+  const selected = options.find((option) => option.id === value);
+  return (
+    <View style={{ gap: 6 }}>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{label}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {options.map((option) => {
+          const active = option.id === value;
+          return (
+            <Pressable
+              key={option.id}
+              accessibilityRole="button"
+              accessibilityLabel={option.label}
+              accessibilityState={{ selected: active, disabled }}
+              disabled={disabled}
+              onPress={() => onChange(option.id)}
+              style={({ pressed }) => ({
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: active ? colors.accent : colors.border,
+                backgroundColor: active || pressed ? colors.surface2 : colors.surface1,
+              })}
+            >
+              <Text style={{
+                color: active ? colors.foreground : colors.foregroundMuted,
+                fontSize: 12.5,
+                fontWeight: active ? "600" : "400",
+              }}>
+                {option.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {selected?.description ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+          {selected.description}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 export function IssueDetail({ theme, hostId, issue, meta, context, navigation, onChanged, onRetry }: {
   theme: Theme;
   hostId: string;
@@ -82,13 +138,24 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
   const colors = theme.colors;
   const run = useRpc(issueAction);
   const create = useRpc(createIssueWorkspace);
+  const updateIssue = useRpc(issueUpdate);
+  const readOptions = useRpc(repoOptions);
+  const settings = useSettings(preferences);
   const paseo = usePaseo();
   const readComments = useRpc(issueComments);
   const { request } = usePageRequest();
   const postComment = useRpc(postIssueComment);
   const [startOpen, setStartOpen] = useState(false);
-  const [base, setBase] = useState(() => preferredBase(issue.branches, issue.base));
+  const [base, setBase] = useState("");
   const [provider, setProvider] = useState("");
+  const [providerTouched, setProviderTouched] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const [collapsedProviders, setCollapsedProviders] = useState<Record<string, boolean>>({});
+  const [thinkingOptionId, setThinkingOptionId] = useState("");
+  const [modeId, setModeId] = useState("");
+  const [controlOverrides, setControlOverrides] = useState<Record<string, unknown>>({});
+  const [labelsOpen, setLabelsOpen] = useState(false);
   const [createRequestId, setCreateRequestId] = useState(newRequestId);
   const [startRequestId, setStartRequestId] = useState(newRequestId);
   const [started, setStarted] = useState<{
@@ -107,7 +174,14 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
   const ownWorkspace = Boolean(linked && context.currentWorkspace && linked.id === context.currentWorkspace.workspaceId);
   const current = context.currentWorkspace;
   const branches = issue.branches;
-  const chosenBase = branches.includes(base) ? base : preferredBase(branches, issue.base);
+  const savedBase = settings.status === "ready"
+    ? settings.values.startBases[`${context.projectId}:${context.repositoryId}`] : undefined;
+  const chosenBase = base && branches.includes(base) ? base
+    : savedBase && branches.includes(savedBase) ? savedBase : preferredBase(branches, issue.base);
+  const assignees = issue.assignees ?? [];
+  const assigned = assignees.includes(username);
+  const baseTarget = { ...context.commentScope, repository: context.repository, repositoryId: context.repositoryId, number: issue.number, username };
+  const currentLabelNames = labels.map((label) => label.name);
   const relativeTime = formatRelativeTime(updatedAt);
   const linkedBranch = ownWorkspace ? current?.issueBranch : issue.linkedBranch;
   const target = { ...context.commentScope, repository: context.repository, repositoryId: context.repositoryId, number: issue.number };
@@ -115,16 +189,103 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
 
   const providers = useQuery({
     queryKey: ["cnb", hostId, "provider-options"],
-    queryFn: () => paseo.providers.snapshot(),
+    queryFn: async () => {
+      const readCatalog = async () => readProviderCatalog(await paseo.providers.snapshot());
+      let catalog = await readCatalog();
+      if (catalog.entries.length === 0 || catalog.entries.some((entry) => entry.status === "loading")) {
+        let refreshError: unknown;
+        try {
+          await paseo.providers.refresh();
+        } catch (error) {
+          refreshError = error;
+        }
+        catalog = await readCatalog();
+        if (catalog.entries.length === 0 && refreshError) throw refreshError;
+      }
+      return catalog.options;
+    },
     enabled: startOpen,
     retry: false,
   });
-  const providerOptions = (providers.isSuccess ? providers.data.entries : []).flatMap((entry) => entry.enabled
-    ? (entry.models ?? []).filter((model) => model.isSelectable !== false).map((model) => ({
-      value: `${entry.provider}/${model.id}`,
-      label: `${entry.label ?? entry.provider} · ${model.label}`,
-    }))
-    : []);
+  const providerOptions = providers.isSuccess ? providers.data : [];
+  const savedProvider = settings.status === "ready" ? settings.values.startProvider : undefined;
+  const chosenProvider = providerTouched ? provider
+    : providerOptions.some((option) => option.value === savedProvider) ? savedProvider! : "";
+  const selectedOption = providerOptions.find((option) => option.value === chosenProvider);
+  const modelGroups = useMemo(() => {
+    const query = modelQuery.trim().toLowerCase();
+    const groups: { provider: string; label: string; options: ProviderChoice[] }[] = [];
+    for (const option of providerOptions) {
+      if (query && !`${option.providerLabel} ${option.modelLabel} ${option.description ?? ""} ${option.value}`
+        .toLowerCase().includes(query)) continue;
+      let group = groups.find((entry) => entry.provider === option.provider);
+      if (!group) {
+        group = { provider: option.provider, label: option.providerLabel, options: [] };
+        groups.push(group);
+      }
+      group.options.push(option);
+    }
+    return groups;
+  }, [modelQuery, providerOptions]);
+  const modelThinkingOptions = selectedOption?.thinkingOptions ?? [];
+  const chosenThinkingId = modelThinkingOptions.some((option) => option.id === thinkingOptionId)
+    ? thinkingOptionId
+    : selectedOption?.defaultThinkingOptionId ?? modelThinkingOptions[0]?.id ?? "";
+  const providerModes = selectedOption?.modes ?? [];
+  const chosenModeId = providerModes.some((mode) => mode.id === modeId)
+    ? modeId
+    : selectedOption?.defaultModeId ?? providerModes[0]?.id ?? "";
+  const optionScope = context.commentScope.scope === "project"
+    ? { scope: "project" as const, projectId: context.commentScope.projectId }
+    : { scope: "workspace" as const, workspaceId: context.commentScope.workspaceId };
+  const optionsQuery = useQuery({
+    queryKey: ["cnb", hostId, "repo-options", optionScope, context.repositoryId, username],
+    queryFn: () => readOptions({ ...optionScope, repository: context.repository, repositoryId: context.repositoryId, username }),
+    enabled: labelsOpen,
+    retry: false,
+  });
+  const projectRoot = useQuery({
+    queryKey: ["cnb", hostId, "project-root", context.projectId],
+    queryFn: async () => {
+      const { projects } = await paseo.projects.list();
+      return projects.find((project) => project.projectId === context.projectId)?.projectRootPath ?? "";
+    },
+    enabled: startOpen && Boolean(selectedOption),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const providerControlsQuery = useQuery({
+    queryKey: ["cnb", hostId, "provider-controls", selectedOption?.value ?? "", chosenModeId, projectRoot.data ?? ""],
+    queryFn: () => paseo.providers.listControls({
+      provider: selectedOption?.value ?? "",
+      cwd: projectRoot.data ?? "",
+      ...(chosenModeId ? { modeId: chosenModeId } : {}),
+    }),
+    enabled: startOpen && Boolean(selectedOption) && Boolean(projectRoot.data),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const providerControls = providerControlsQuery.data?.controls ?? [];
+  const controlValues: Record<string, unknown> = {};
+  for (const control of providerControls) {
+    const stored = controlOverrides[control.key];
+    if (control.type === "toggle") {
+      controlValues[control.key] = typeof stored === "boolean"
+        ? stored
+        : typeof providerControlsQuery.data?.options?.[control.key] === "boolean"
+          ? providerControlsQuery.data.options[control.key]
+          : Boolean(control.defaultValue);
+    } else {
+      controlValues[control.key] = typeof stored === "string"
+        ? stored
+        : typeof providerControlsQuery.data?.options?.[control.key] === "string"
+          ? providerControlsQuery.data.options[control.key]
+          : control.defaultValue ?? control.choices[0]?.value ?? "";
+    }
+  }
+  const providerOptionsPayload = providerControls.length > 0
+    ? Object.fromEntries(providerControls.map((control) => [control.key, controlValues[control.key]]))
+    : undefined;
 
   const commentsKey = ["cnb", hostId, "issue-comments", username, target] as const;
   const comments = useInfiniteQuery({
@@ -141,7 +302,14 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
   }
 
   const action = useMutation({
-    async mutationFn(input: { mode: StartMode | "linked-agent"; base: string; provider: string }) {
+    async mutationFn(input: {
+      mode: StartMode | "linked-agent";
+      base: string;
+      provider: string;
+      thinkingOptionId?: string;
+      modeId?: string;
+      providerOptions?: Record<string, unknown>;
+    }) {
       if (input.mode === "link") {
         if (!current) throw new Error("当前工作区不可用，请刷新后重试");
         await run({
@@ -154,6 +322,9 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
         const result = await run({
           workspaceId: linked.id, repositoryId: context.repositoryId, number: issue.number,
           action: "start", linkedOnly: true, base: input.base, provider: input.provider, requestId: startRequestId,
+          ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          ...(input.modeId ? { modeId: input.modeId } : {}),
+          ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
         });
         return { workspace: result.workspace, agentId: result.agentId, kind: "agent" as const };
       }
@@ -163,6 +334,9 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
         projectId: context.projectId, repository: context.repository, number: issue.number,
         repositoryId: context.repositoryId, base: input.base, requestId: createRequestId,
         provider: input.mode === "agent" ? input.provider : undefined,
+        thinkingOptionId: input.mode === "agent" ? input.thinkingOptionId : undefined,
+        modeId: input.mode === "agent" ? input.modeId : undefined,
+        providerOptions: input.mode === "agent" ? input.providerOptions : undefined,
       });
       return { workspace: result.workspace, agentId: result.agentId, kind: input.mode };
     },
@@ -178,12 +352,43 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
       setCreateRequestId(newRequestId());
       setStartRequestId(newRequestId());
       setStartOpen(false);
+      const nextProvider = input.mode === "agent" || input.mode === "linked-agent" ? input.provider : undefined;
+      const nextBase = input.mode !== "linked-agent" ? input.base : undefined;
+      if (settings.status === "ready"
+        && ((nextProvider && nextProvider !== savedProvider) || (nextBase && nextBase !== savedBase))) {
+        const values = { ...settings.values };
+        if (nextProvider) values.startProvider = nextProvider;
+        if (nextBase) values.startBases = { ...values.startBases, [`${context.projectId}:${context.repositoryId}`]: nextBase };
+        void settings.save(values, settings.revision).then((saved) => {
+          if (!saved) console.error("cnb.issue.start-defaults.failed", { projectId: context.projectId });
+        }).catch((error: unknown) => {
+          console.error("cnb.issue.start-defaults.failed", { projectId: context.projectId, error: String(error) });
+        });
+      }
       await onChanged();
-      if (input.mode === "workspace" && result.workspace && navigation) {
-        navigation.openWorkspace({ workspaceId: result.workspace.id });
+      if (navigation) {
+        if (result.kind === "agent" && result.agentId) navigation.openAgent?.({ agentId: result.agentId });
+        else if (result.workspace) navigation.openWorkspace({ workspaceId: result.workspace.id });
       }
     },
   });
+
+  const update = useMutation({
+    mutationFn: updateIssue,
+    async onSuccess() {
+      await onChanged();
+    },
+  });
+  function runUpdate(action: "claim" | "unclaim" | "close" | "open") {
+    update.mutate({ ...baseTarget, action });
+  }
+  function toggleLabel(name: string) {
+    const next = currentLabelNames.includes(name)
+      ? currentLabelNames.filter((label) => label !== name)
+      : [...currentLabelNames, name];
+    if (next.length > 10) return;
+    update.mutate({ ...baseTarget, action: "labels", labels: next });
+  }
 
   const unlink = useMutation({
     async mutationFn() {
@@ -213,7 +418,7 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
     },
   });
 
-  const busy = action.isPending || unlink.isPending;
+  const busy = action.isPending || unlink.isPending || update.isPending;
   const retainedCommentError = comments.isFetchNextPageError && canRetainPages(comments.error);
   const readableComments = comments.isSuccess || retainedCommentError;
   const loadedComments = readableComments ? comments.data?.pages.flatMap((page) => page.items) ?? [] : [];
@@ -227,6 +432,12 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
   function showStart() {
     action.reset();
     setStarted(null);
+    setModelPickerOpen(false);
+    setModelQuery("");
+    setCollapsedProviders({});
+    setThinkingOptionId("");
+    setModeId("");
+    setControlOverrides({});
     setStartOpen(true);
   }
 
@@ -246,6 +457,72 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
             ) : null}
             {relativeTime ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>更新于 {relativeTime}</Text> : null}
           </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            {isOpen && !assigned ? (
+              <ActionButton theme={theme} small icon="UserPlus" label="认领 ISSUE" disabled={busy}
+                onPress={() => runUpdate("claim")} />
+            ) : null}
+            {assigned ? (
+              <ActionButton theme={theme} small icon="UserMinus" label="取消认领" disabled={busy}
+                onPress={() => runUpdate("unclaim")} />
+            ) : null}
+            {isOpen ? (
+              <ActionButton theme={theme} small icon="CircleSlash" label="关闭 ISSUE" disabled={busy}
+                onPress={() => runUpdate("close")} />
+            ) : (
+              <ActionButton theme={theme} small icon="RotateCcw" label="重新打开" disabled={busy}
+                onPress={() => runUpdate("open")} />
+            )}
+            <ActionButton theme={theme} small icon="Tag" label={labelsOpen ? "收起标签" : "管理标签"}
+              disabled={busy} onPress={() => setLabelsOpen(!labelsOpen)} />
+            {assignees.length > 0 ? (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                处理人：{assignees.join("、")}
+              </Text>
+            ) : null}
+          </View>
+
+          {labelsOpen ? (
+            <View style={{
+              gap: 6,
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface1,
+            }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>选择标签（最多 10 个，点选后立即保存）</Text>
+              {optionsQuery.isFetching && !optionsQuery.data ? (
+                <SpinnerText theme={theme} text="正在读取仓库标签…" />
+              ) : null}
+              <PullError theme={theme} error={optionsQuery.error?.message}
+                retry={() => { void optionsQuery.refetch(); }} />
+              {optionsQuery.data ? (
+                optionsQuery.data.labels.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {optionsQuery.data.labels.map((label) => {
+                      const active = currentLabelNames.includes(label.name);
+                      return (
+                        <ActionButton
+                          key={label.name}
+                          theme={theme}
+                          small
+                          variant={active ? "primary" : "default"}
+                          subtle={!active}
+                          label={active ? `${label.name} ✓` : label.name}
+                          disabled={busy || (!active && currentLabelNames.length >= 10)}
+                          onPress={() => toggleLabel(label.name)}
+                        />
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>仓库暂无可用标签。</Text>
+                )
+              ) : null}
+            </View>
+          ) : null}
 
           {issue.body ? <CnbMarkdown theme={theme}>{issue.body}</CnbMarkdown> : (
             <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>暂无描述</Text>
@@ -350,7 +627,17 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
           )}
 
           {startOpen ? (
-            <Modal title={linked ? "启动 Agent" : "从 ISSUE 开工"} open onOpenChange={(open) => { if (!busy) setStartOpen(open); }}>
+            <Modal title={linked ? "启动 Agent" : "从 ISSUE 开工"} open onOpenChange={(open) => {
+              if (!busy && !open) {
+                setModelPickerOpen(false);
+                setModelQuery("");
+                setCollapsedProviders({});
+                setThinkingOptionId("");
+                setModeId("");
+                setControlOverrides({});
+              }
+              if (!busy) setStartOpen(open);
+            }}>
               <Modal.Content contentContainerStyle={{ gap: 12 }}>
                 <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>#{issue.number} {issue.title}</Text>
                 {linked ? (
@@ -360,9 +647,238 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
                     options={branches.map((branch) => ({ label: branch, value: branch }))}
                     onValueChange={(value) => { setBase(value); resetIntent(); }} />
                 )}
-                <SettingsSelect label="Agent 模型" value={provider} onValueChange={setProvider}
-                  disabled={providers.isFetching || busy}
-                  options={[{ value: "", label: providers.isFetching ? "正在读取模型" : "选择模型" }, ...providerOptions]} />
+                <View style={{ gap: 6 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Agent 模型</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={selectedOption ? `Agent 模型：${selectedOption.label}` : "选择 Agent 模型"}
+                    accessibilityState={{ expanded: modelPickerOpen, disabled: providers.isFetching || busy }}
+                    disabled={providers.isFetching || busy}
+                    onPress={() => {
+                      if (!modelPickerOpen) setCollapsedProviders({});
+                      setModelQuery("");
+                      setModelPickerOpen((open) => !open);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      minHeight: 38,
+                      paddingHorizontal: 11,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: modelPickerOpen ? colors.accent : colors.border,
+                      backgroundColor: pressed ? colors.surface2 : colors.surface1,
+                    })}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+                      <Icon name="Bot" size={15} color={selectedOption ? colors.accent : colors.foregroundMuted} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text numberOfLines={1} style={{
+                          color: selectedOption ? colors.foreground : colors.foregroundMuted,
+                          fontSize: 13,
+                          fontWeight: selectedOption ? "600" : "400",
+                        }}>
+                          {selectedOption ? selectedOption.modelLabel : providers.isFetching ? "正在读取模型…" : "选择模型"}
+                        </Text>
+                        {selectedOption ? (
+                          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                            {selectedOption.providerLabel}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                    <Icon name={modelPickerOpen ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
+                  </Pressable>
+                  {modelPickerOpen ? (
+                    <View style={{
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface0,
+                      overflow: "hidden",
+                    }}>
+                      <View style={{ padding: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+                        <PullInput
+                          theme={theme}
+                          accessibilityLabel="搜索模型和提供商"
+                          placeholder="搜索模型和提供商…"
+                          value={modelQuery}
+                          onChangeText={setModelQuery}
+                          style={{ minHeight: 32, paddingVertical: 5 }}
+                        />
+                      </View>
+                      <ScrollView style={{ maxHeight: 260 }} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
+                        {modelGroups.length > 0 ? modelGroups.map((group, groupIndex) => {
+                          const expanded = Boolean(modelQuery.trim()) || !collapsedProviders[group.provider];
+                          return (
+                            <View key={group.provider} style={{
+                              borderTopWidth: groupIndex === 0 ? 0 : 1,
+                              borderTopColor: colors.border,
+                            }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={`${group.label}，${group.options.length} 个模型`}
+                                accessibilityState={{ expanded }}
+                                onPress={() => setCollapsedProviders((current) => ({
+                                  ...current,
+                                  [group.provider]: !current[group.provider],
+                                }))}
+                                style={({ pressed }) => ({
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  paddingHorizontal: 10,
+                                  paddingTop: 8,
+                                  paddingBottom: 5,
+                                  backgroundColor: pressed ? colors.surface2 : "transparent",
+                                })}
+                              >
+                                <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13}
+                                  color={colors.foregroundMuted} />
+                                <Text style={{
+                                  color: colors.foregroundMuted,
+                                  fontSize: 11,
+                                  fontWeight: "600",
+                                  flex: 1,
+                                }}>
+                                  {group.label}
+                                </Text>
+                                <Text style={{ color: colors.foregroundMuted, fontSize: 10.5 }}>
+                                  {group.options.length}
+                                </Text>
+                              </Pressable>
+                              {expanded ? group.options.map((option) => {
+                                const active = option.value === chosenProvider;
+                                return (
+                                  <Pressable
+                                    key={option.value}
+                                    accessibilityRole="button"
+                                    accessibilityState={{ selected: active }}
+                                    onPress={() => {
+                                      setProviderTouched(true);
+                                      setProvider(option.value);
+                                      setThinkingOptionId("");
+                                      setModeId("");
+                                      setControlOverrides({});
+                                      setModelPickerOpen(false);
+                                      setModelQuery("");
+                                    }}
+                                    style={({ pressed }) => ({
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      paddingHorizontal: 10,
+                                      paddingVertical: 8,
+                                      backgroundColor: active || pressed ? colors.surface2 : "transparent",
+                                    })}
+                                  >
+                                    <Icon name="Bot" size={14} color={active ? colors.accent : colors.foregroundMuted} />
+                                    <View style={{ flex: 1, minWidth: 0 }}>
+                                      <Text numberOfLines={1} style={{
+                                        color: colors.foreground,
+                                        fontSize: 12.5,
+                                        fontWeight: active ? "600" : "400",
+                                      }}>
+                                        {option.modelLabel}
+                                      </Text>
+                                      {option.description && option.description !== option.modelLabel ? (
+                                        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                                          {option.description}
+                                        </Text>
+                                      ) : null}
+                                    </View>
+                                    {active ? <Icon name="Check" size={14} color={colors.accent} /> : null}
+                                  </Pressable>
+                                );
+                              }) : null}
+                            </View>
+                          );
+                        }) : (
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 12 }}>
+                            {providers.isFetching ? "正在读取模型…" : modelQuery.trim() ? "没有匹配的模型" : "当前没有可用模型"}
+                          </Text>
+                        )}
+                      </ScrollView>
+                    </View>
+                  ) : null}
+                </View>
+                <ChoiceChips theme={theme} label="思考等级" value={chosenThinkingId} options={modelThinkingOptions}
+                  disabled={busy} onChange={setThinkingOptionId} />
+                <ChoiceChips theme={theme} label="权限" value={chosenModeId} options={providerModes}
+                  disabled={busy} onChange={setModeId} />
+                {selectedOption && (projectRoot.isFetching || providerControlsQuery.isFetching) && !providerControlsQuery.data ? (
+                  <SpinnerText theme={theme} text="正在读取运行选项…" />
+                ) : null}
+                {providerControls.length > 0 ? (
+                  <View style={{ gap: 6 }}>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>运行选项</Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                      {providerControls.map((control) => {
+                        if (control.type === "select") {
+                          return (
+                            <View key={control.key} style={{ flexGrow: 1, minWidth: 180, maxWidth: "100%" }}>
+                              <SettingsSelect
+                                label={control.label}
+                                value={String(controlValues[control.key] ?? "")}
+                                disabled={busy}
+                                options={control.choices.map((choice) => ({ value: choice.value, label: choice.label }))}
+                                onValueChange={(value) => setControlOverrides((current) => ({
+                                  ...current, [control.key]: value,
+                                }))}
+                              />
+                            </View>
+                          );
+                        }
+                        const active = Boolean(controlValues[control.key]);
+                        const controlLabel = control.key === "fast_mode" ? "快速模式" : control.label;
+                        return (
+                          <Pressable
+                            key={control.key}
+                            accessibilityRole="switch"
+                            accessibilityLabel={controlLabel}
+                            accessibilityState={{ checked: active, disabled: busy }}
+                            disabled={busy}
+                            onPress={() => setControlOverrides((current) => ({
+                              ...current, [control.key]: !active,
+                            }))}
+                            style={({ pressed }) => ({
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 5,
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: active ? colors.accent : colors.border,
+                              backgroundColor: active || pressed ? colors.surface2 : colors.surface1,
+                            })}
+                          >
+                            <Icon name={control.key === "fast_mode" ? "Zap" : "ToggleRight"} size={14}
+                              color={active ? colors.accent : colors.foregroundMuted} />
+                            <Text style={{
+                              color: active ? colors.foreground : colors.foregroundMuted,
+                              fontSize: 12.5,
+                              fontWeight: active ? "600" : "400",
+                            }}>
+                              {controlLabel}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+                <PullError
+                  theme={theme}
+                  error={providerControlsQuery.error?.message ?? projectRoot.error?.message}
+                  retry={() => {
+                    if (projectRoot.error) void projectRoot.refetch();
+                    else void providerControlsQuery.refetch();
+                  }}
+                />
                 <PullError theme={theme} error={providers.error?.message} retry={() => { void providers.refetch(); }} />
                 {providers.isSuccess && !providerOptions.length ?
                   <Notice theme={theme} tone="warning" message="当前 daemon 没有可用的 Agent 模型。" /> : null}
@@ -373,8 +889,15 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
                 <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
                   <ActionButton theme={theme} label="取消" disabled={busy} onPress={() => setStartOpen(false)} />
                   <ActionButton theme={theme} variant="primary" icon="Play" label={busy ? "正在启动…" : "确认启动 Agent"}
-                    disabled={busy || !canStart || !providerOptions.some((option) => option.value === provider)}
-                    onPress={() => action.mutate({ mode: linked ? "linked-agent" : "agent", base: linkedBranch || chosenBase, provider })} />
+                    disabled={busy || !canStart || !providerOptions.some((option) => option.value === chosenProvider)}
+                    onPress={() => action.mutate({
+                      mode: linked ? "linked-agent" : "agent",
+                      base: linkedBranch || chosenBase,
+                      provider: chosenProvider,
+                      ...(chosenThinkingId ? { thinkingOptionId: chosenThinkingId } : {}),
+                      ...(chosenModeId ? { modeId: chosenModeId } : {}),
+                      ...(providerOptionsPayload ? { providerOptions: providerOptionsPayload } : {}),
+                    })} />
                 </View>
               </Modal.Content>
             </Modal>
@@ -457,6 +980,7 @@ export function IssueDetail({ theme, hostId, issue, meta, context, navigation, o
 
       <PullError theme={theme} error={action.error?.message} />
       <PullError theme={theme} error={unlink.error?.message} />
+      <PullError theme={theme} error={update.error?.message} />
 
       <View>
         <View style={{

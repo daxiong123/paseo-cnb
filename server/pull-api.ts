@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { z } from "zod";
 import { number, slug, type resource as resourceSchema } from "../shared/cnb.ts";
-import { branchName, buildId, failed, inboxPageSize, sha, side, type inboxKind } from "../shared/pulls.ts";
+import { branchName, buildId, failed, inboxPageSize, sha, side, type inboxKind, type pull as PullView } from "../shared/pulls.ts";
 import type { Repository, Send } from "./cnb.ts";
 
 export const row = z.object({ number, title: z.string(), state: z.string(), is_merged: z.boolean().optional() });
@@ -32,7 +32,11 @@ const pullDetail = row.extend({
   blocked_on: z.string().nullish(),
   mergeable_state: z.string().nullish(),
   is_wip: z.boolean(),
-  reviewers: z.array(z.object({ user: z.object({ username: z.string() }), review_state: z.string() })).nullish(),
+  labels: z.array(apiLabel).nullish(),
+  reviewers: z.array(z.object({
+    user: z.object({ username: z.string(), nickname: z.string().nullish() }),
+    review_state: z.string(),
+  })).nullish(),
 });
 const check = z.object({ context: z.string(), state: z.string(), description: z.string().nullish() })
   .transform((item) => ({ name: item.context, state: item.state, description: item.description ?? "" }));
@@ -88,7 +92,7 @@ function inboxPageKey(groups: { number: string }[][]) {
   const ids = groups.map((items) => items.map((item) => item.number));
   return createHash("sha256").update(JSON.stringify(ids)).digest("hex");
 }
-const operationMarker = /(?:^|\n\n)<!-- better-paseo-cnb:(?:review:[a-zA-Z0-9_-]{16,100}|npc:[0-9a-f]{40,64}) -->$/;
+const operationMarker = /(?:^|\n\n)<!-- better-paseo-cnb:(?:review:[a-zA-Z0-9_-]{16,100}|pull-comment:[a-zA-Z0-9_-]{16,100}|npc:[0-9a-f]{40,64}) -->$/;
 
 export function entry(repo: Repository, resource: z.infer<typeof resourceSchema>, item: z.infer<typeof row>) {
   return {
@@ -107,6 +111,18 @@ function normalizeLabelColor(raw: string | null | undefined): string | undefined
   return undefined;
 }
 
+export function normalizeLabels(raw: readonly { name?: string | null; color?: string | null }[] | null | undefined) {
+  return (raw ?? [])
+    .map((candidate) => {
+      const name = candidate.name?.trim().slice(0, 100);
+      if (!name) return null;
+      const color = normalizeLabelColor(candidate.color);
+      return color ? { name, color } : { name };
+    })
+    .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
+    .slice(0, 20);
+}
+
 function normalizeTimestamp(candidates: readonly (string | null | undefined)[]): string | undefined {
   for (const candidate of candidates) {
     const trimmed = candidate?.trim();
@@ -118,15 +134,7 @@ function normalizeTimestamp(candidates: readonly (string | null | undefined)[]):
 export function inboxEntry(repo: Repository, resource: z.infer<typeof resourceSchema>, item: z.infer<typeof inboxRow>) {
   const author = (item.author?.nickname?.trim() || item.author?.username?.trim() || "").slice(0, 200) || undefined;
   const updatedAt = normalizeTimestamp([item.updated_at, item.last_acted_at, item.created_at]);
-  const labels = (item.labels ?? [])
-    .map((candidate) => {
-      const name = candidate.name?.trim().slice(0, 100);
-      if (!name) return null;
-      const color = normalizeLabelColor(candidate.color);
-      return color ? { name, color } : { name };
-    })
-    .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
-    .slice(0, 20);
+  const labels = normalizeLabels(item.labels);
   const commentCount = typeof item.comment_count === "number" ? item.comment_count : undefined;
   const draft = resource === "pulls" && typeof item.is_wip === "boolean" ? item.is_wip : undefined;
   return {
@@ -145,6 +153,12 @@ function overview(repo: Repository, item: z.infer<typeof pullDetail>) {
   return {
     ...entry(repo, "pulls", item), body: item.body ?? "", head: item.head, base: item.base, draft: item.is_wip,
     blockedOn: item.blocked_on ?? "", mergeableState: item.mergeable_state ?? "",
+    reviewers: (item.reviewers ?? []).map(({ user, review_state: state }) => ({
+      username: user.username,
+      ...(user.nickname?.trim() ? { nickname: user.nickname.trim() } : {}),
+      state,
+    })),
+    labels: normalizeLabels(item.labels),
   };
 }
 
@@ -184,7 +198,7 @@ export function pullApi(send: Send, token: string) {
     async pull(repo: Repository, id: string) { return overview(repo, await readPull(repo, id)); },
     async findOpenPulls(repo: Repository, branch: string) {
       const seen = new Set<string>();
-      const matches = [];
+      const matches: z.infer<typeof PullView>[] = [];
       for (let page = 1; ; page++) {
         const entries = await send(`${pullPath(repo)}?state=open&page=${page}&page_size=100`, z.array(pullDetail));
         for (const item of entries) {
@@ -285,6 +299,34 @@ export function pullApi(send: Send, token: string) {
     async pullFiles(repo: Repository, id: string) {
       const files = await send(`${pullPath(repo, id)}/files`, z.array(apiFile));
       return files.map((file) => ({ path: file.filename, status: file.status, patch: file.patch ?? "" }));
+    },
+    async addPullReviewers(repo: Repository, id: string, reviewers: string[]) {
+      const result = await send(`${pullPath(repo, id)}/reviewers`, z.object({ number: number.optional() }), {
+        body: JSON.stringify({ reviewers }),
+      });
+      if (result.number !== undefined && result.number !== id) throw new Error("CNB 返回了不同编号的 PR");
+    },
+    async addPullLabels(repo: Repository, id: string, labels: string[]) {
+      await send(`${pullPath(repo, id)}/labels`, z.unknown(), { body: JSON.stringify({ labels }) });
+    },
+    async addPullComment(repo: Repository, id: string, input: { body: string; requestId: string }, username: string,
+      verify: () => Promise<unknown>) {
+      const marker = `<!-- better-paseo-cnb:pull-comment:${input.requestId} -->`;
+      const expected = `${input.body}\n\n${marker}`;
+      const path = `${pullPath(repo, id)}/comments`;
+      let page = 0;
+      for await (const items of pages(path, z.array(comments))) {
+        page++;
+        const existing = items.find((item) => item.author.username === username && (item.body ?? "").trimEnd().endsWith(marker));
+        if (existing) {
+          if ((existing.body ?? "").trimEnd() !== expected) throw new Error("请求标识已有其他评论内容，请先核对 CNB 原页");
+          return { id: existing.id, author: existing.author.nickname || existing.author.username, body: input.body };
+        }
+        if (page >= 20) throw new Error("此 PR 的评论分页过多，无法核对上次评论，请到 CNB 原页评论");
+      }
+      await verify();
+      const created = await send(path, comments, { body: JSON.stringify({ body: expected, work_mode: false }) });
+      return { id: created.id, author: created.author.nickname || created.author.username, body: input.body };
     },
     async submitReview(repo: Repository, id: string, userReview: {
       event: "comment" | "approve" | "request_changes"; body: string;

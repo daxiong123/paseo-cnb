@@ -18,7 +18,8 @@ export function useInboxCount(hostId: string, observeOnly = false) {
   const read = useRpc(inboxCount);
   const username = account.isSuccess && (observeOnly || account.isFetchedAfterMount) ? account.data.username : undefined;
   const projects = settings.status === "ready" ? settings.values.projects : undefined;
-  const options = inboxCountOptions(hostId, username, projects, read);
+  const scope = settings.status === "ready" && !settings.values.relevantBadge ? "all" : "relevant";
+  const options = inboxCountOptions(hostId, username, projects, read, scope);
   const count = useQuery({ ...options, enabled: options.enabled && !observeOnly });
   const { refetch: checkAccount } = account;
   useEffect(() => {

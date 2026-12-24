@@ -1,6 +1,7 @@
 {
   "id": "better-paseo-cnb",
   "name": "Better Paseo CNB",
+  "icon": "assets/icon.png",
   "description": "View CNB ISSUE details, review pull requests, and check builds in Paseo using your existing cnb-cli login.",
   "media": [
     "assets/cnb-inbox.png",

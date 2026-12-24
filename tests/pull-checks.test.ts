@@ -67,6 +67,7 @@ function fixture(options: {
   } } as unknown as PluginServerContext, {
     api: async () => client,
     target: async () => ({ workspace: {} as Workspace, repo, getClient: async () => client }),
+    projectTarget: async () => ({ project: { projectId: "project" }, repo, client }),
     readPreferences: async () => ({ projects: {} }),
     related: async () => [],
     serial: (_key, action) => action(),

@@ -7,15 +7,16 @@ export function inboxCountOptions(
   hostId: string, username: string | undefined,
   projects: Record<string, { id: string; path: string }> | undefined,
   read: (input: RpcInput<typeof inboxCount>) => Promise<RpcOutput<typeof inboxCount>>,
+  scope: "all" | "relevant" = "relevant",
 ) {
   return {
     // The inbox refresh and PR mutations invalidate this prefix. Filters and
     // pagination only change the list query, never the host-wide total.
-    queryKey: ["cnb", hostId, "inbox", "count", username, projects] as const,
+    queryKey: ["cnb", hostId, "inbox", "count", username, projects, scope] as const,
     enabled: Boolean(username && projects),
     queryFn: () => {
       if (!username || !projects) throw new Error("请先确认 CNB 账号与仓库设置");
-      return read({ username });
+      return read({ username, scope });
     },
     staleTime: countInterval,
     refetchInterval: countInterval,

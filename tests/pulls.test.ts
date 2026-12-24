@@ -8,8 +8,8 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { RpcOutput } from "@getpaseo/plugin";
 import { issueKey } from "../shared/cnb.ts";
 import {
-  createPull, currentPull, diffLines, openPullWorktree, pullBuilds, pullChecks, pullDraft, pullFeedback,
-  pullFile, pullFiles, pullInbox, pullKey, pullOverview, pullReview, pullStages, requestNpc,
+  createPull, currentPull, diffLines, openPullWorktree, patchStats, pullBuilds, pullChecks, pullDraft, pullFeedback,
+  pullFile, pullFiles, pullInbox, pullKey, pullLink, pullOverview, pullReview, pullStages, requestNpc,
 } from "../shared/pulls.ts";
 import { cnb } from "../server/cnb.ts";
 import { registerPulls } from "../server/pulls.ts";
@@ -21,6 +21,8 @@ const branch = "cnb/issue-42";
 const patch = "@@ -5,2 +5,3 @@\n same\n-old\n+new\n+next\n";
 
 test("unified diff keeps sides, zero-width hunks and file header lines separate", () => {
+  assert.deepEqual(patchStats("+++ a\n--- b\n+one\n-two\n"), { additions: 1, deletions: 1 });
+  assert.deepEqual(patchStats(patch), { additions: 2, deletions: 1 });
   const rows = diffLines(`+++ b/file\n${patch}@@ -0,0 +20,1 @@\n+++src\n\\ No newline at end of file\n`);
   assert.deepEqual(rows.slice(0, 6).map(({ left, right }) => [left, right]), [
     [null, null], [null, null], [5, 5], [6, null], [null, 6], [null, 7],
@@ -294,9 +296,12 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
         async create(input: {
           idempotencyKey: string; metadata: Workspace["metadata"]; source: { branchName: string; refName: string };
         }) {
+          assert.equal(input.source.refName, head);
           assert.equal(git(root, "rev-parse", input.source.refName), head);
-          if (reviewKey) assert.equal(reviewKey, input.idempotencyKey);
-          else {
+          if (reviewKey) {
+            assert.equal(reviewKey, input.idempotencyKey);
+          } else {
+            assert.match(input.idempotencyKey, /^better-paseo-cnb:review:v2:/);
             git(root, "worktree", "add", "-b", input.source.branchName, reviewPath, input.source.refName);
             assert.equal(git(reviewPath, "rev-parse", "HEAD"), head);
             reviewKey = input.idempotencyKey;
@@ -324,9 +329,10 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
       handlers.set(rpc.name, handler);
     } } as unknown as PluginServerContext, {
       api: async () => api, target: async (id) => ({ workspace: id === main.id ? main : workspace, repo, getClient: async () => api }),
+      projectTarget: async () => ({ project: { projectId: "project" }, repo, client: api }),
       readPreferences: async () => ({ projects: { project: repo, duplicate: repo, "stale-project": { ...repo, id: "previous-owner" } } }),
       async related(_context, workspace, repository, resource, number) {
-        assert.equal(workspace.id, main.id);
+        assert.equal(workspace.projectId, main.projectId);
         assert.equal(repository.id, repo.id);
         assert.equal(resource, "pulls");
         assert.equal(number, "71");
@@ -370,7 +376,18 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     assert.deepEqual(overview.workspaces, [
       { id: "source", title: workspace.title }, { id: "other-linked", title: "Related by activity" },
     ]);
+    assert.deepEqual(overview.reviewers, [{ username: author.username, nickname: author.nickname, state: "pending" }]);
+    assert.deepEqual(overview.labels, [{ name: "ready", color: "#16a34a" }]);
     assert.equal(detailReads, 1);
+
+    const projectScope = { projectId: "project", repository: repo.path, repositoryId: repo.id, number: "71", username: author.username };
+    const projectOverview = await rpc(pullOverview, projectScope);
+    assert.equal(projectOverview.number, "71");
+    assert.deepEqual(projectOverview.workspaces, overview.workspaces);
+    const projectSnapshot = { ...projectScope, head, base };
+    assert.deepEqual(await rpc(pullFiles, projectSnapshot), [{ path: "src/login.ts", status: "modify", additions: 2, deletions: 1 }]);
+    assert.equal((await rpc(pullChecks, projectSnapshot)).checks[0].name, "Unit tests");
+    await assert.rejects(rpc(openPullWorktree, projectSnapshot), /需要先关联一个 Paseo 工作区/);
 
     const worktree = await rpc(openPullWorktree, target);
     assert.equal(worktree.id, "review");
@@ -489,6 +506,161 @@ test("Issue worktree to PR, failure and feedback drafts, review, NPC, and inbox"
     assert.equal(afterMerge.canCreate, true);
     assert.deepEqual(writes, { pr: 1, review: 1, npc: 1 });
     assert.deepEqual(unexpected, []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("PR comments are idempotent per request and hide the operation marker", async () => {
+  const requestId = "pull-comment-intent-1";
+  const marker = `<!-- better-paseo-cnb:pull-comment:${requestId} -->`;
+  const posted: { id: string; body: string; author: { username: string; nickname?: string } }[] = [];
+  let posts = 0;
+  const client = cnb("fixture", async (value, init) => {
+    const url = new URL(String(value));
+    if (url.pathname === `/${repo.path}/-/pulls/71/comments` && init?.method === "POST") {
+      const { body } = JSON.parse(String(init.body));
+      posts++;
+      const item = { id: String(posts), body, author: { username: "mel", nickname: "Mel" } };
+      posted.push(item);
+      return Response.json(item, { status: 201 });
+    }
+    if (url.pathname === `/${repo.path}/-/pulls/71/comments`) return Response.json(posted);
+    if (url.pathname === `/${repo.path}/-/pulls/71/reviews`) return Response.json([]);
+    throw new Error(`Unexpected route ${url.pathname}`);
+  });
+  const first = await client.addPullComment(repo, "71", { body: "请核对缓存", requestId }, "mel", async () => {});
+  assert.equal(posts, 1);
+  assert.deepEqual(first, { id: "1", author: "Mel", body: "请核对缓存" });
+  assert.equal(posted[0].body, `请核对缓存\n\n${marker}`);
+  const retry = await client.addPullComment(repo, "71", { body: "请核对缓存", requestId }, "mel", async () => {});
+  assert.equal(posts, 1);
+  assert.deepEqual(retry, first);
+  await assert.rejects(client.addPullComment(repo, "71", { body: "另一条", requestId }, "mel", async () => {}), /其他评论内容/);
+  const feedback = await client.pullFeedback(repo, "71", 1);
+  assert.deepEqual(feedback.items.map(({ body }) => body), ["请核对缓存"]);
+});
+
+test("creating a PR supports draft titles, reviewers and labels without repeating on retry", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "better-paseo-cnb-pr-create-"));
+  try {
+    const root = join(directory, "repo");
+    const bare = join(directory, "remote.git");
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const commit = (cwd: string, title: string) =>
+      git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "--allow-empty", "-m", title);
+    git(directory, "init", "-b", "main", root);
+    commit(root, "base");
+    const base = git(root, "rev-parse", "HEAD");
+    git(directory, "clone", "--bare", root, bare);
+    git(root, "remote", "add", "origin", "https://cnb.cool/sub/repo.git");
+    git(root, "config", "--add", `url.${bare}.insteadOf`, `${repo.webUrl}.git`);
+    git(root, "remote", "set-url", "--push", "origin", bare);
+    git(root, "switch", "-c", "feature/login");
+    commit(root, "add login");
+    git(root, "push", "origin", "feature/login");
+    const branch = "feature/login";
+    const workspace = {
+      id: "ws", projectId: "project", projectKind: "git", workspaceDirectory: root, projectRootPath: root,
+      title: "Workspace", metadata: {},
+    } as unknown as Workspace;
+    type MockPull = {
+      number: string; title: string; state: string; is_wip: boolean; body: string;
+      author: { username: string };
+      head: { ref: string; sha: string; repo: { path: string } };
+      base: { ref: string; sha: string; repo: { path: string } };
+      labels: { name: string; color?: string }[];
+      reviewers: { user: { username: string; nickname?: string }; review_state: string }[];
+    };
+    const state: { created: MockPull | null } = { created: null };
+    let pullReads = 0;
+    const postedReviewers: unknown[] = [];
+    const postedLabels: unknown[] = [];
+    const api = cnb("fixture", async (value, init) => {
+      const url = new URL(String(value));
+      if (url.pathname === "/user") return Response.json({ username: "mel" });
+      if (url.pathname === `/${repo.path}` || url.pathname === "/sub/repo") {
+        return Response.json({ id: repo.id, path: repo.path, web_url: repo.webUrl });
+      }
+      if (url.pathname === `/${repo.path}/-/pulls` && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        state.created = {
+          number: "81", title: body.title, state: "open", is_wip: false, body: body.body,
+          author: { username: "mel" },
+          head: { ref: `refs/heads/${body.head}`, sha: git(root, "rev-parse", "HEAD"), repo: { path: repo.path } },
+          base: { ref: `refs/heads/${body.base}`, sha: base, repo: { path: repo.path } },
+          labels: [], reviewers: [],
+        };
+        return Response.json(state.created);
+      }
+      if (url.pathname === `/${repo.path}/-/pulls` && init?.method === "GET") {
+        return Response.json(state.created ? [state.created] : []);
+      }
+      if (url.pathname === `/${repo.path}/-/pulls/81/reviewers` && init?.method === "POST") {
+        postedReviewers.push(JSON.parse(String(init.body)));
+        state.created?.reviewers.push({ user: { username: "bob", nickname: "Bob" }, review_state: "pending" });
+        return Response.json(state.created);
+      }
+      if (url.pathname === `/${repo.path}/-/pulls/81/labels` && init?.method === "POST") {
+        postedLabels.push(JSON.parse(String(init.body)));
+        state.created?.labels.push({ name: "bug", color: "#dc2626" });
+        return Response.json({ name: "bug" });
+      }
+      if (url.pathname === `/${repo.path}/-/pulls/81`) {
+        pullReads++;
+        return Response.json(state.created);
+      }
+      throw new Error(`Unexpected route ${url.pathname}`);
+    });
+    const handlers = new Map<string, (input: unknown, context: PluginHandlerContext) => Promise<unknown>>();
+    registerPulls({ handle(contract: { name: string }, handler: (input: unknown, context: PluginHandlerContext) => Promise<unknown>) {
+      handlers.set(contract.name, handler);
+    } } as unknown as PluginServerContext, {
+      api: async () => api,
+      target: async () => ({ workspace, repo, getClient: async () => api }),
+      projectTarget: async () => ({ project: { projectId: "project" }, repo, client: api }),
+      readPreferences: async () => ({ projects: { project: repo } }),
+      related: async () => [],
+      serial: async (_key, operation) => operation(),
+    });
+    const context = {
+      paseo: {
+        workspaces: {
+          ref(id: string) {
+            assert.equal(id, workspace.id);
+            return {
+              async refresh() { return workspace; },
+              async setMetadata(values: Record<string, unknown>) { Object.assign(workspace.metadata!, values); },
+            };
+          },
+        },
+      },
+    } as unknown as PluginHandlerContext;
+    async function rpc<I, O>(contract: { name: string; input: { parse(input: I): unknown }; output: { parse(output: unknown): O } }, input: I) {
+      const handler = handlers.get(contract.name);
+      assert.ok(handler, `missing ${contract.name}`);
+      return contract.output.parse(await handler(contract.input.parse(input), context));
+    }
+    const input = {
+      workspaceId: workspace.id, repository: repo.path, branch, base: "main", title: "Add login", body: "Body",
+      draft: true, reviewers: ["bob"], labels: ["bug"],
+    };
+    const first = await rpc(createPull, input);
+    assert.equal(first.number, "81");
+    assert.equal(state.created?.title, "[WIP] Add login");
+    assert.deepEqual(postedReviewers, [{ reviewers: ["bob"] }]);
+    assert.deepEqual(postedLabels, [{ labels: ["bug"] }]);
+    assert.deepEqual(first.reviewers, [{ username: "bob", nickname: "Bob", state: "pending" }]);
+    assert.deepEqual(first.labels, [{ name: "bug", color: "#dc2626" }]);
+    const readsAfterFirst = pullReads;
+    const retry = await rpc(createPull, input);
+    assert.equal(retry.number, "81");
+    assert.equal(postedReviewers.length, 1);
+    assert.equal(postedLabels.length, 1);
+    assert.equal(pullReads, readsAfterFirst);
+    assert.equal(pullLink.parse(workspace.metadata?.[pullKey]).number, "81");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

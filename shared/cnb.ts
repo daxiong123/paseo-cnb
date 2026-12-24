@@ -25,6 +25,9 @@ export const preferences = defineSettings({
     preferPluginLinks: z.boolean().default(true),
     chatLinks: z.boolean().default(true),
     directChatLinks: z.boolean().default(false),
+    relevantBadge: z.boolean().default(true),
+    startProvider: z.string().min(1).max(512).optional(),
+    startBases: z.record(z.string(), z.string().min(1).max(512)).default({}),
     projects: z.record(z.string(), repository).default({}),
     automation: z.record(z.string(), automation).default({}),
   }),
@@ -110,7 +113,10 @@ export const getItem = defineRpc({
     resource: z.literal("issues"), number, repository: slug, repositoryId: z.string().min(1).optional(),
     username: z.string().min(1).optional(),
   }),
-  output: entry.extend({ ...itemMeta, body: z.string(), workspace: linked.nullable(), related: z.array(linked) }),
+  output: entry.extend({
+    ...itemMeta, body: z.string(), assignees: z.array(z.string().min(1)),
+    workspace: linked.nullable(), related: z.array(linked),
+  }),
 });
 
 const projectIssue = z.object({ projectId: z.string().min(1), repository: slug, repositoryId: z.string().min(1), number });
@@ -127,6 +133,7 @@ export const inboxIssue = defineRpc({
     branches: z.array(z.string()),
     base: z.string().nullable(),
     workspaceError: z.string().nullable(),
+    assignees: z.array(z.string().min(1)),
   }),
 });
 
@@ -165,7 +172,14 @@ export const postIssueComment = defineRpc({
 
 export const createIssueWorkspace = defineRpc({
   name: "cnb.issue-workspace",
-  input: projectIssue.extend({ base: z.string().min(1).max(512), requestId, provider: z.string().min(1).max(512).optional() }),
+  input: projectIssue.extend({
+    base: z.string().min(1).max(512),
+    requestId,
+    provider: z.string().min(1).max(512).optional(),
+    thinkingOptionId: z.string().min(1).max(128).optional(),
+    modeId: z.string().min(1).max(128).optional(),
+    providerOptions: z.record(z.string(), z.unknown()).optional(),
+  }),
   output: z.object({ workspace: linked, agentId: z.string().optional() }),
 });
 
@@ -214,9 +228,46 @@ export const issueAction = defineRpc({
       repositoryId: z.string().min(1),
       base: z.string().min(1).max(512),
       provider: z.string().min(1).max(512),
+      thinkingOptionId: z.string().min(1).max(128).optional(),
+      modeId: z.string().min(1).max(128).optional(),
+      providerOptions: z.record(z.string(), z.unknown()).optional(),
     }),
   ]),
   output: z.object({ workspace: linked, agentId: z.string().optional() }),
+});
+
+const repositoryScope = {
+  repository: slug, repositoryId: z.string().min(1), username: z.string().min(1),
+};
+export const repoOptions = defineRpc({
+  name: "cnb.repo-options",
+  input: z.discriminatedUnion("scope", [
+    z.object({ scope: z.literal("project"), projectId: z.string().min(1), ...repositoryScope }),
+    z.object({ scope: z.literal("workspace"), workspaceId: z.string().min(1), base: z.string().min(1).max(512).optional(), ...repositoryScope }),
+  ]),
+  output: z.object({
+    labels: z.array(itemLabel),
+    members: z.array(z.object({ username: z.string().min(1).max(200), nickname: z.string().min(1).max(200).optional() })),
+    summary: z.string(),
+  }),
+});
+
+export const issueUpdate = defineRpc({
+  name: "cnb.issue-update",
+  input: z.object({
+    scope: z.enum(["project", "workspace"]),
+    projectId: z.string().min(1).optional(),
+    workspaceId: z.string().min(1).optional(),
+    ...repositoryScope,
+    number,
+    action: z.enum(["claim", "unclaim", "close", "open", "labels"]),
+    labels: z.array(z.string().min(1).max(100)).max(10).optional(),
+  }).refine((value) => value.scope === "project" ? Boolean(value.projectId) : Boolean(value.workspaceId), {
+    message: "需要项目或工作区作用域",
+  }).refine((value) => value.action !== "labels" || value.labels !== undefined, {
+    message: "请选择标签",
+  }),
+  output: entry.extend({ ...itemMeta, body: z.string(), assignees: z.array(z.string().min(1)) }),
 });
 
 export const issueReference = z.object({
