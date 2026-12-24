@@ -26,7 +26,7 @@
 ## 身份与状态
 
 - **CLI 账号**属于运行 daemon 的系统用户。插件要求支持按主机取凭据的稳定版 cnb-cli 1.24.14 或更高版本，可通过 daemon 的 `CNB_CLI_PATH` 指定绝对路径。适配器在隔离的临时 Git 环境中请求 `cnb.cool` 的凭据，用于 daemon 的 OpenAPI 调用。真实项目的 fetch 和 push 沿用项目的 Git 认证。排查时分别验证 CLI 账号和 Git 访问。
-- **聊天正文单击**由独立的 host 设置 `directChatLinks` 控制，默认关闭。只在 Web 运行时通过[面板内监听](client/web.ts)处理当前会话用户与助手正文中的标准 CNB PR 和 ISSUE 链接。不要在全局注册或依赖最近消息列表。保留修饰键、网页入口和其他链接的行为。宿主升级时验证宽窄屏、Paseo 原生 Markdown、Better Paseo 以及切换与卸载时的监听清理。无法定位面板和导航失败分别排查客户端日志 `cnb.chat-link.unsupported` 和 `cnb.chat-link.open.failed`。
+- **聊天正文单击**由独立的 host 设置 `directChatLinks` 控制，默认关闭。只在 Web 运行时通过[面板内监听](client/web.ts)处理当前会话用户与助手正文中的标准 CNB PR 和 ISSUE 链接。GenUI 卡片须核对时间线行的插件 ID、消息 ID 和链接角色。优先使用实际地址，缺少地址属性时只解析链接自身显示的完整网址。不要在全局注册或依赖最近消息列表。保留修饰键、网页入口和其他链接的行为。宿主升级时验证宽窄屏、Paseo 原生 Markdown、Better Paseo 以及切换与卸载时的监听清理。无法定位面板和导航失败分别排查客户端日志 `cnb.chat-link.unsupported` 和 `cnb.chat-link.open.failed`。
 - **快捷入口**的打开方式和聊天识别开关按 host 保存。原始会话、URL 参数及片段不写入插件缓存或日志。点击后由 `cnb.resolve-link` 按当前账号从已核验仓库定位项目。工作区提示仅用于在同仓库多个工作区中选择，不能跳过仓库身份核验。详情及 PR 后续操作传递账号与仓库 ID，旧客户端缺失字段时保留原有路径校验。账号或仓库变化时隔离缓存及评审草稿。
 - **仓库身份**由 CNB 仓库 ID 确定。自动发现从项目根目录枚举 Git remote，再让 Git 解析实际 URL，支持 `insteadOf`。候选支持 `https://cnb.cool`、`https://git.cnb.cool` 以及 `cnb.cool` / `git.cnb.cool` 的 SSH remote，多个 remote 指向同一仓库时按 ID 合并；多个不同仓库需选择。手动配对按 `projectId` 保存在 host 设置中，每次使用前核对当前仓库 ID；恢复 Git 识别会移除该项目的手动记录。
 - **工作区关联**保存在 Paseo 元数据中。ISSUE 对应 `better-paseo-cnb.issue`，PR 对应 `better-paseo-cnb.pull`，经确认的工作区链接对应 `better-paseo-cnb.share-url`。同一项目可有多个 worktree，读取当前分支及执行分支校验时应使用实际工作区目录。调整元数据结构须覆盖旧记录缺少可选字段的情形。
@@ -34,7 +34,7 @@
 - **侧栏待办数量**由 [cnb.inbox-count](server/inbox-count.ts) 只读汇总所有开放 ISSUE 和 PR。先核对账号，复用待办仓库发现和 ID 去重。仅统计时校验仓库计数字段，缺字段才逐页读该类型并复核仓库身份。任一类型失败即移除该仓库的小计，保留错误。查询按 host、账号和手动配对隔离，归入待办刷新范围，不受列表筛选和分页影响。每 5 分钟刷新。排查时查看 `cnb.inbox.count`、`cnb.inbox.count.failed`、`cnb.inbox.discovery.failed`、`cnb.inbox.count.paginate`、`cnb.inbox.count.page` 和 `cnb.inbox.count.repository.failed`。
 - **分页**。待办按仓库独立追加，`cnb.inbox-page` 要核对项目、仓库路径、仓库 ID 和账号。待办搜索、最早更新与评论最多按所选范围跨页计算，混排按类型和编号去重。[客户端](client/use-inbox-pages.ts)只允许同一次列表读取的响应写回原仓库。工作区列表、ISSUE 讨论和构建读取也要核对面板账号，防止切换身份后混用旧页。排查时查看 `cnb.inbox.page`、`cnb.pull.builds.page` 及其 `.failed` 事件和 `cnb.page.account-changed`。
 - **对话输入框选择器**在支持 `addComposerPillItem` 和 `ComposerPill` 的宿主上按需注册，保留现有 SDK 和最低版本。只有已手动配对或存在 CNB 远端的项目才显示快捷按钮，无需预先关联 ISSUE。无配对的 Git 项目用 `cnb.has-remote` 在项目根目录执行 `cnbRemotes`，不预取凭据或列表。用入口的工作区和 Agent ID 定位，禁止从最近活动推断。`cnb.attachment-page` 复用工作区仓库解析，翻页和 `cnb.attachment-item` 重新核对仓库 ID、路径和账号。拒绝访问后隐藏旧项。跨仓库搜索使用 `cnb.attachment`，按账号查询并在选中时核对来源。保留 RPC 名称供现有调用方定位。[查询结果](server/attachments.ts)中的正文最多 6,000 个 Unicode 码点。
-- **对话引用**仅通过输入框上方的按钮选择，不注册附件源。用 [setPrompt](client/issue-prompt.ts) 追加可编辑的编号、标题、链接和引用正文，不触发发送。按 host、工作区、Agent 隔离临时记录，以仓库 ID 与编号区分同号条目。再次点击仅撤回唯一且未改动的引用。保留用户的其他文字及附件，禁止用旧草稿覆盖新输入。
+- **对话引用**仅通过输入框上方的按钮选择，不注册附件源。用 [setPrompt](client/issue-prompt.ts) 追加可编辑的编号、标题、链接和引用正文，不触发发送。按 host、工作区、Agent 隔离临时记录，以仓库 ID 与编号区分同号条目。选择器关闭会卸载查询观察器，写入必须由原会话完成。详情返回后重新核对账号并按原 Agent ID 读取最新草稿。写入前后核对 SDK 快照与当前面板唯一可见的编辑器，无法读取编辑器时仍需核对 SDK 快照。只在选择器仍打开时关闭弹窗并聚焦输入框。再次点击仅撤回唯一且未改动的引用。保留用户的其他文字及附件，禁止用旧草稿覆盖新输入。加载期间仍可关闭选择器或继续输入，引用未完成时按回车或发送会暂停本次发送，引用出现后由用户自行再发。若 Slash Commands 显式参数或整段替换使非空草稿缺少已选 ISSUE 的编号或标准链接，入口标记待确认并在下次发送前打开确认层。用户可重新带入，重新核对仓库并读取，保留现有文字，或取消缺失的选择并保留草稿，两种选择都不自动发送。清空草稿、主动移除或正常发送后不把选择带到下一条草稿。上述发送保护仅用于桌面端和 Web 端识别到的标准输入框。
 
 ## 写入、重试与草稿
 
@@ -46,11 +46,15 @@
 
 ### 新建工作区选择 ISSUE
 
-[原生选择器](client/new-workspace.tsx) 仅在有 CNB 远端或已配对的项目显示。选择后用临时元数据 `better-paseo-cnb.issue-selection` 记录项目、仓库、账号和编号。[创建钩子](server/new-workspace.ts) 仅处理带此选择的请求，复核项目、仓库 ID 和路径、账号、开放状态及已有工作区关联，成功后将临时记录替换为 `better-paseo-cnb.issue`。
+[原生选择器](client/new-workspace.tsx) 仅在有 CNB 远端或已配对的项目显示。选择后用临时元数据 `better-paseo-cnb.issue-selection` 记录项目、仓库、账号和编号。先写入 `loading: true` 再查询详情，草稿确认编号与规范链接后才移除该标记。带此标记的创建请求即使没有 Agent 也要拒绝并记录 `cnb.new-workspace.loading`。加载失败可清除重选，排查 `cnb.new-workspace.snapshot.failed`。[创建钩子](server/new-workspace.ts) 仅处理带此选择的请求，复核项目、仓库 ID 和路径、账号、开放状态及已有工作区关联，成功后将临时记录替换为 `better-paseo-cnb.issue`。
 
 Paseo 0.22.3 用提交时原始的 `agent.initialPrompt` 启动 Agent。[草稿同步逻辑](client/new-workspace-draft.ts) 在提交前写入同一 host 唯一可编辑的新建工作区草稿。带 Agent 创建时，钩子需校验首条消息中的[标题行与规范链接](shared/issue-prompt.ts)，缺失时以 `cnb.new-workspace.prompt-missing` 明确阻止创建。仅创建工作区时可只保存关联。
 
+窄屏关闭模型菜单时，宿主可能没有挂载 `useComposer()`。仅在没有 SDK 草稿的 Web 运行时，[输入框适配器](client/workspace-editor.ts) 从当前选择器所在行向上定位同一创建表单的唯一可编辑输入框，通过标准输入事件同步。不能搜索整个页面或读写其他对话。宿主升级后检查表单、输入框和提交按钮的定位标识。无法安全定位时保留创建拦截，检查 `cnb.new-workspace.draft-unavailable`。
+
 清除选择或切换项目后，若仍有自动写入的引用，用同一临时键保存清除状态、编号和链接。旧引用仍在时，钩子以 `cnb.new-workspace.removal-pending` 阻止发送。正文改动或引用重复时保留草稿，等用户手动移除或明确保留。窄屏还需验证模型菜单未打开、打开后关闭与再次打开的行为。日志和工作区元数据都不得保存草稿正文。
+
+已有会话的 `cnb.attachment.snapshot` 只表示详情读取成功。用 `cnb.issue.draft` 的请求 ID 关联写入确认（`confirmed`）、未确认（`unconfirmed`）、操作失败（`failed`）、手动撤回（`removed`）、引用标识消失（`changed`）、草稿清空（`cleared`）、加载中拦截发送（`blocked-loading`）、引用缺失拦截发送（`blocked-missing`）和取消缺失的选择（`dismissed`）。清空不代表 Agent 已收到消息。诊断 RPC 只接受标识和预定义状态，严禁上传正文、链接或错误原文。
 
 ### ISSUE 讨论
 
@@ -102,8 +106,9 @@ npm test
 | [pulls.test.ts](tests/pulls.test.ts) | 临时 Git 传输、PR 创建与复用、失败检查和反馈草稿、行内评审、重复请求和待办归并。 |
 | [pull-checks.test.ts](tests/pull-checks.test.ts) | 源提交与合并检查分离、局部读取错误、过期草稿与 PR 版本变化。 |
 | [issue-comments.test.ts](tests/issue-comments.test.ts) | 详情元信息、评论标记、账号和仓库变化、响应丢失后的跨页核对。 |
-| [new-workspace.test.ts](tests/new-workspace.test.ts) | 项目范围、搜索、创建前复核、关联写入和首条消息校验。还覆盖先选择再输入、重复引用、跨仓库同号引用、切换项目和延迟移除。 |
-| [chat-links.test.ts](tests/chat-links.test.ts) | 聊天正文直开、点击范围、面板隔离、修饰键、原生端与监听清理。 |
+| [new-workspace.test.ts](tests/new-workspace.test.ts) | 项目范围、搜索、创建前复核、关联写入和首条消息校验。还覆盖先选择再输入、重复引用、跨仓库同号引用、切换项目、加载中提交拦截和延迟移除。 |
+| [issue-draft.test.ts](tests/issue-draft.test.ts) | 关闭选择器后完成写入、请求去重与切换账号、草稿写入确认、编辑器不同步、诊断字段限制、窄屏输入事件和表单隔离。 |
+| [chat-links.test.ts](tests/chat-links.test.ts) | 聊天正文和 GenUI 卡片直开、点击范围、面板隔离、修饰键、原生端与监听清理。 |
 | [links.test.ts](tests/links.test.ts) | 输入框与聊天底部入口互斥、链接解析、可见消息提取、跨页工作区选择、伪造地址与偏好默认值。 |
 | [attachments.test.ts](tests/attachments.test.ts) | ISSUE 与 PR 混排、跨仓库同号、标题与编号搜索、完整链接、权限错误、空搜索单仓库且无发现错误、分页与仓库 ID/路径/账号核对、本地 CNB 远端判定和正文限长。 |
 | [activity.test.ts](tests/activity.test.ts) | 合成事件、下载重定向、整数精度、游标重放、跨仓库关联、回链发布和部分失败。 |

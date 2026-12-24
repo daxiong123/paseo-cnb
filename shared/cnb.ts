@@ -250,6 +250,10 @@ export const issueSelection = project.extend({
   number,
 }).strict();
 
+// Only setup metadata can carry this guard. The snapshot RPC requires a plain selection.
+export const issueLoading = issueSelection.extend({ loading: z.literal(true) })
+  .transform(({ loading: _, ...selection }) => selection);
+
 export const newWorkspaceIssues = defineRpc({
   name: "cnb.new-workspace-issues",
   input: project.extend({ query: attachmentQuery }).strict(),
@@ -286,4 +290,17 @@ export const attachmentItem = defineRpc({
   name: "cnb.attachment-item",
   input: attachmentScope.extend({ expected: repositoryIdentity, number }),
   output: issueReference,
+});
+
+// Never pass prompt text, URLs or arbitrary error strings to this diagnostic.
+const traceId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+export const draftStatus = defineRpc({
+  name: "cnb.issue-draft-status",
+  input: z.object({
+    workspaceId: traceId, agentId: traceId, repositoryId: traceId, number, requestId,
+    stage: z.enum(["confirmed", "unconfirmed", "changed", "cleared", "removed", "failed",
+      "blocked-loading", "blocked-missing", "dismissed"]),
+    editor: z.enum(["matched", "mismatch", "unavailable"]),
+  }).strict(),
+  output: z.null(),
 });

@@ -1,7 +1,7 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   activity, attachmentItem, attachmentPage, autoSync, changeShareUrl, connection, createIssueWorkspace, getItem, inboxIssue, inspectRepository, issueAction, issueComments,
-  hasCnbRemote, issueKey, listItems, postIssueComment, preferences, searchIssues, shareKey, workspaceContext,
+  draftStatus, hasCnbRemote, issueKey, listItems, postIssueComment, preferences, searchIssues, shareKey, workspaceContext,
 } from "./shared/cnb";
 import { pullInboxPage } from "./shared/pulls";
 import { cnb, repoPath, requirePageAccount, resolveManualRepository, type Repository } from "./server/cnb";
@@ -411,6 +411,11 @@ export default function contribute(server: PluginServerContext) {
     const item = await loadAttachment(client, repo, input.number);
     console.info("cnb.attachment.snapshot", { workspaceId: input.workspaceId, repositoryId: repo.id, number: input.number });
     return item;
+  });
+
+  server.handle(draftStatus, (status) => {
+    console.info("cnb.issue.draft", status);
+    return null;
   });
 
   server.handle(searchIssues, async ({ query, username }, { paseo }) => {

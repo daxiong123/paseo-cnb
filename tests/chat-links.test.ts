@@ -85,6 +85,40 @@ test("a URL displayed as plain text in a user message is not a clickable link", 
   stop?.();
 });
 
+test("GenUI card links with a visible CNB URL open in the owning pane only", () => {
+  const { pane, scroll, message, opened, listen } = chat();
+  const stop = listen();
+  const card = (owner: ElementStub, id: string) => new ElementStub('[data-plugin-row="true"]', owner, {
+    "data-history-row-id": id, "data-message-id": "answer",
+  });
+  const link = (row: ElementStub, textContent: string) =>
+    Object.assign(new ElementStub('[role="link"]', row), { textContent });
+  const id = JSON.stringify(["genui", "answer", "card"]);
+  const row = card(scroll, id);
+  const target = link(row, pr);
+  assert.deepEqual(pane.click(new ElementStub("span", target)), ["prevent", "stop"]);
+  assert.deepEqual(pane.click(link(row, issue)), ["prevent", "stop"]);
+  assert.deepEqual(opened, [
+    { repository: "org/team/project", resource: "pulls", number: "495" },
+    { repository: "org/team/project", resource: "issues", number: "12345678901234567890" },
+  ]);
+  const external = link(row, pr);
+  external.attrs.href = "https://example.org";
+  for (const invalid of [external, link(message, issue), link(row, "PR #495"), link(row, pr + "/diff"),
+    link(row, "https://example.org"), link(card(chat().scroll, id), pr), link(card(pane, id), pr),
+    Object.assign(new ElementStub("span", row), { textContent: pr })]) {
+    assert.deepEqual(pane.click(invalid), []);
+  }
+  for (const bad of ["{", "null", '["other","answer"]', '["genui","elsewhere"]']) {
+    assert.deepEqual(pane.click(link(card(scroll, bad), pr)), []);
+  }
+  assert.deepEqual(pane.click(target, { metaKey: true }), []);
+  assert.deepEqual(pane.click(target, { isTrusted: false }), []);
+  stop?.();
+  assert.deepEqual(pane.click(target), []);
+  assert.equal(opened.length, 2);
+});
+
 test("preserves external, modified, untrusted, non-message and unsupported clicks", () => {
   const { pane, scroll, message, better, opened, listen } = chat();
   listen();

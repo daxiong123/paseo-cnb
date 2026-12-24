@@ -24,11 +24,15 @@ export function workspaceDraft() {
         owned = undefined;
       }
       if (!selectedId) return "ready";
-      if (owned) return !draft || hasIssuePrompt(draft.prompt, owned) ? "ready" : "missing";
+      if (owned) {
+        if (!draft) return pending ? "pending" : "ready";
+        return hasIssuePrompt(draft.prompt, owned) ? "ready" : "missing";
+      }
       if (!pending || referenceKey(pending.repository.id, pending.number) !== selectedId) return "missing";
       if (!draft) return "pending";
       owned = insertIssue(draft, pending);
-      return "ready";
+      // setPrompt is a command. SDK snapshots confirm the new text on a later render.
+      return hasIssuePrompt(draft.prompt, owned) ? "ready" : "pending";
     },
     release() { owned = undefined; },
   };

@@ -262,3 +262,18 @@ test("pending removal prevents sending an old project's edited ISSUE until clear
   sync.release();
   assert.equal(sync.removal(), null);
 });
+
+test("loading selection blocks creation before project or CNB access with or without an agent", async () => {
+  const f = fixture();
+  const item = await fixture().snapshot();
+  const metadata = { custom: "keep", [issueSelectionKey]: { ...selection, loading: true } };
+  const complete = request();
+  complete.metadata = metadata;
+  complete.agent!.initialPrompt = "首条输入\n\n" + issuePrompt(item);
+  for (const input of [complete, { ...complete, agent: undefined }]) {
+    await assert.rejects(f.create(input), /正在/);
+    assert.deepEqual(input.metadata, metadata);
+  }
+  assert.deepEqual(f.state.targets, []);
+  assert.deepEqual(f.state.urls, []);
+});

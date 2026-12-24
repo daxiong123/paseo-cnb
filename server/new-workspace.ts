@@ -1,6 +1,6 @@
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { issueKey, issueRemoval, issueSelection, issueSelectionKey, newWorkspaceAttachment, newWorkspaceIssues } from "../shared/cnb.ts";
+import { issueKey, issueLoading, issueRemoval, issueSelection, issueSelectionKey, newWorkspaceAttachment, newWorkspaceIssues } from "../shared/cnb.ts";
 import { hasIssuePrompt } from "../shared/issue-prompt.ts";
 import { issueAttachment, readAttachmentPage } from "./attachments.ts";
 import { requirePageAccount, type cnb, type Repository } from "./cnb.ts";
@@ -70,11 +70,17 @@ export function registerNewWorkspace(server: PluginServerContext, target: Projec
     // Only handle an explicit selection from the New workspace form.
     const raw = request.metadata?.[issueSelectionKey];
     if (raw == null) return;
+    const loading = issueLoading.safeParse(raw).data;
+    if (loading) {
+      const { projectId, repository, number } = loading;
+      console.warn("cnb.new-workspace.loading", { projectId, repositoryId: repository.id, number });
+      throw new Error(`正在带入 ISSUE #${number}，请等引用出现在草稿中后重试，或清除选择`);
+    }
     const removal = issueRemoval.safeParse(raw);
     if (removal.success) {
       if (hasIssuePrompt(request.agent?.initialPrompt ?? "", removal.data)) {
         console.warn("cnb.new-workspace.removal-pending", { number: removal.data.number });
-        throw new Error("旧的 ISSUE 引用尚未移除，请打开模型菜单完成移除，或在输入框中手动删除引用");
+        throw new Error("旧的 ISSUE 引用尚未移除，请等待清除完成，或在输入框中手动删除引用");
       }
       const metadata = { ...request.metadata };
       delete metadata[issueSelectionKey];
@@ -92,7 +98,7 @@ export function registerNewWorkspace(server: PluginServerContext, target: Projec
       // hook returns a different one. Never silently create a contextless Agent.
       if (request.agent && !hasIssuePrompt(request.agent.initialPrompt ?? "", issue)) {
         console.warn("cnb.new-workspace.prompt-missing", trace);
-        throw new Error(`首条消息缺少 ISSUE #${number} 的引用。请打开模型菜单完成写入，或清除选择后重新选择 ISSUE`);
+        throw new Error(`首条消息缺少 ISSUE #${number} 的引用。请清除选择后重新选择 ISSUE`);
       }
       const metadata = { ...request.metadata };
       delete metadata[issueSelectionKey];
