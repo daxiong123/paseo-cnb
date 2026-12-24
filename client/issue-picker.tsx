@@ -1,28 +1,46 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
-import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, ScrollView, Text, View } from "react-native";
+import { useInfiniteQuery, useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RpcOutput } from "@getpaseo/plugin";
 import {
   useAgent, useComposers, useRpc, useSettings, useWorkspace,
   type PluginClientContext, type PluginComposer, type PluginPopoverProps,
 } from "@getpaseo/plugin/client";
 import * as UI from "@getpaseo/plugin/client/ui";
-import { attachmentItem, attachmentPage, hasCnbRemote, preferences, searchIssues } from "../shared/cnb";
+import { attachmentItem, attachmentPage, draftStatus, hasCnbRemote, newRequestId, preferences, searchIssues } from "../shared/cnb";
 import { canRetainPages, formatRelativeTime } from "./inbox-helpers";
 import { hasIssuePrompt, referenceKey } from "../shared/issue-prompt";
-import { insertIssue, removeIssue, selectionLabel, type Insertion } from "./issue-prompt";
+import { conversationWriter, missingIssues, reconcileIssues, removeIssue, selectionLabel, type Insertion, type Report } from "./issue-prompt";
+import { bindChatSubmit, visibleChatPrompt } from "./web";
 import type { ComposerControls, Pill, PillProps } from "./composer-controls";
 import { ActionButton, IconButton, PullError, SearchField, SegmentedTabs, SpinnerText } from "./pull-ui";
 import { CnbAccount, usePageRequest } from "./settings";
 
 type Selections = Map<string, Map<string, Insertion>>;
-type Target = { workspaceId: string; agentId: string; inserted: Map<string, Insertion> };
-type Choice = { number: string; label: string; meta: string; repository: Page["repository"]; url?: string };
+type Target = {
+  workspaceId: string; agentId: string; inserted: Map<string, Insertion>;
+  writer: ReturnType<typeof conversationWriter>; reporter: (repositoryId: string, number: string) => Report;
+  dismissMissing(): void;
+};
+type Source = { number: string; repository: Page["repository"]; url?: string };
+type Choice = Source & { label: string; meta: string };
 type Page = RpcOutput<typeof attachmentPage>;
 type Cursor = { page: number; expected?: Page["repository"] };
 
 const { ComposerPill } = UI as typeof UI & { ComposerPill?: Pill };
 const title = "选择 CNB ISSUE 写入草稿";
+const writeKey = (hostId: string, workspaceId: string, agentId: string) => ["cnb", hostId, workspaceId, "issue-insert", agentId];
+
+function draftReporter(client: PluginClientContext, workspaceId: string, agentId: string): Target["reporter"] {
+  return (repositoryId, number) => {
+    const ids = { workspaceId, agentId, repositoryId, number, requestId: newRequestId() };
+    return (stage, editor = "unavailable") => {
+      void client.rpc(draftStatus, { ...ids, stage, editor }).catch(() => {
+        console.error("cnb.issue.draft.report.failed", { ...ids, stage, editor });
+      });
+    };
+  };
+}
 
 export function registerIssuePicker(client: PluginClientContext & ComposerControls) {
   if (ComposerPill && client.addComposerPillItem) {
@@ -30,25 +48,29 @@ export function registerIssuePicker(client: PluginClientContext & ComposerContro
     // blocks per conversation, and release them on clear/send or plugin unload.
     const sessions: Selections = new Map();
     client.addComposerPillItem({
-      id: "cnb-issue", title, Component: (props) => <IssuePill {...props} sessions={sessions} />,
+      id: "cnb-issue", title, Component: (props) => <IssuePill {...props} sessions={sessions} client={client} />,
     });
   }
 }
 
-function IssuePill({ host, workspaceId, agentId, openPopover, sessions }: PillProps & { sessions: Selections }) {
+function IssuePill({ host, workspaceId, agentId, openPopover, sessions, client }: PillProps & { sessions: Selections; client: PluginClientContext }) {
   const workspace = useWorkspace(workspaceId);
+  const anchor = useRef<View>(null);
+  const toast = UI.useToast();
+  const [, redraw] = useState(0);
   const [composer] = useComposers({ agentId });
   const session = JSON.stringify([host.id, workspaceId, agentId]);
   const inserted = useMemo(() => sessions.get(session) ?? new Map<string, Insertion>(), [sessions, session]);
+  const writing = useIsMutating({ mutationKey: writeKey(host.id, workspaceId, agentId) }) > 0;
   const prompt = composer?.prompt ?? "";
-  const selected = [...inserted.values()].filter((item) => hasIssuePrompt(prompt, item));
+  const missing = missingIssues(inserted, prompt);
   useEffect(() => {
-    // Releases excerpts when the message is sent or the reference is manually deleted.
-    if (!composer) return;
-    for (const [key, item] of inserted) if (!hasIssuePrompt(prompt, item)) inserted.delete(key);
+    // The receipt may be recorded just after the SDK publishes the new text.
+    if (!composer || writing) return;
+    reconcileIssues(inserted, prompt);
     if (!inserted.size) sessions.delete(session);
     else sessions.set(session, inserted);
-  }, [composer, prompt, inserted, sessions, session]);
+  }, [composer, prompt, inserted, sessions, session, writing]);
   const settings = useSettings(preferences);
   const checkRemote = useRpc(hasCnbRemote);
   const active = !!workspace && !workspace.archivingAt && settings.status === "ready";
@@ -65,53 +87,104 @@ function IssuePill({ host, workspaceId, agentId, openPopover, sessions }: PillPr
     if (remote.isError) console.warn("cnb.attachment.remote-check.failed", { hostId: host.id, workspaceId });
   }, [remote.isError, host.id, workspaceId]);
   const available = paired || (checkGit && remote.isSuccess && remote.data);
-  if (!ComposerPill || !available) return null;
+  const currentWorkspace = useAgent(agentId, (agent) => agent.workspaceId);
+  const cache = useQueryClient();
+  const writer = useMemo(() => conversationWriter(inserted, (username) => {
+    const account = cache.getQueryState<{ username: string }>(["cnb", host.id, "connection"]);
+    if (account?.status !== "success" || account.data?.username !== username) return;
+    return client.composers({ agentId })[0];
+  }, () => visibleChatPrompt(Platform.OS, anchor.current)), [inserted, cache, client, host.id, agentId]);
+  useLayoutEffect(() => writer.published(), [writer, prompt]);
+  useLayoutEffect(() => writer.cancel, [writer, currentWorkspace, available, workspace?.projectId]);
 
   // Capture the originating tab even on hosts that do not forward IDs into a popover.
-  return <ComposerPill icon="CircleDot" label={selectionLabel(selected)} title={title}
-    onPress={() => openPopover((props) => (
-      <CnbAccount hostId={props.host.id} theme={props.theme}>
-        <IssuePicker {...props} workspaceId={workspaceId} agentId={agentId} inserted={inserted} />
-      </CnbAccount>
-    ))} />;
+  const openPicker = useCallback(() => {
+    openPopover((props) => (
+      <IssuePicker {...props} workspaceId={workspaceId} agentId={agentId} inserted={inserted} writer={writer}
+        reporter={draftReporter(client, workspaceId, agentId)}
+        dismissMissing={() => {
+          const latest = client.composers({ agentId })[0];
+          if (!latest) {
+            toast.error("原对话已不可用，请重新打开目标对话");
+            return;
+          }
+          try {
+            writer.dismissMissing(latest.prompt);
+          } catch (error) {
+            toast.error(error instanceof Error ? error.message : String(error));
+            return;
+          }
+          if (!inserted.size) sessions.delete(session);
+          redraw(n => n + 1);
+        }} />
+    ));
+  }, [openPopover, workspaceId, agentId, inserted, writer, client, toast, sessions, session]);
+  useLayoutEffect(() => {
+    if (!available || currentWorkspace !== workspaceId) return;
+    return bindChatSubmit(Platform.OS, anchor.current, writer.checkSend, (reason) => {
+      if (reason === "loading") toast.show("ISSUE 正在带入，请等引用出现后再发送", { variant: "warning" });
+      else openPicker();
+    });
+  }, [available, currentWorkspace, workspaceId, writer, openPicker, toast]);
+  if (!ComposerPill || !available) return null;
+  const needsReview = !!prompt && missing.length > 0;
+  const label = needsReview ? `${selectionLabel(missing)} 待确认` : selectionLabel(prompt ? [...inserted.values()] : []);
+  return (
+    <>
+      <View ref={anchor} collapsable={false} style={{ display: "none" }} />
+      <ComposerPill icon={needsReview ? "AlertTriangle" : "CircleDot"}
+        label={writing ? "正在带入 ISSUE…" : label}
+        title={needsReview ? "确认草稿中缺失的 ISSUE" : title} onPress={openPicker} />
+    </>
+  );
 }
 
 function IssuePicker(props: PluginPopoverProps & Target) {
   const [composer] = useComposers({ agentId: props.agentId });
+  const writing = useIsMutating({ mutationKey: writeKey(props.host.id, props.workspaceId, props.agentId) }) > 0;
   const [tab, setTab] = useState<"local" | "all">("local");
   const currentWorkspace = useAgent(props.agentId, (agent) => agent.workspaceId);
   if (!composer || currentWorkspace !== props.workspaceId) {
     return <PullError theme={props.theme} error="原对话已不可用，请在目标对话重新打开选择器" />;
   }
+  const missing = missingIssues(props.inserted, composer.prompt);
   return (
     <View style={{ width: props.layout.compact ? "100%" : 352, maxWidth: "100%", gap: 8, padding: 10 }}>
-      <SegmentedTabs<"local" | "all"> theme={props.theme} value={tab} fullWidth
+      {missing.length ? (
+        <Text style={{ color: props.theme.colors.foreground, fontSize: 13, lineHeight: 19 }}>
+          当前草稿缺少已选 ISSUE 的编号或链接。请重新带入或取消选择，再发送消息。
+        </Text>
+      ) : <SegmentedTabs<"local" | "all"> theme={props.theme} value={tab} fullWidth
         options={[{ value: "local", label: "当前仓库" }, { value: "all", label: "跨仓库" }]} onChange={setTab} />
-      <IssueList key={tab} {...props} composer={composer} cross={tab === "all"} />
+      }
+      <CnbAccount hostId={props.host.id} theme={props.theme}>
+        <IssueList key={tab} {...props} composer={composer} cross={tab === "all"} missing={missing} />
+      </CnbAccount>
+      {missing.length ? <ActionButton theme={props.theme} small subtle disabled={writing} label="取消缺失的选择，保留草稿"
+        onPress={() => { props.dismissMissing(); props.close(); }} /> : null}
     </View>
   );
 }
 
-function IssueList({ host, theme, layout, workspaceId, agentId, composer, inserted, cross, close }: PluginPopoverProps & Target & { composer: PluginComposer; cross: boolean }) {
+function IssueList({ host, theme, layout, workspaceId, agentId, composer, inserted, writer, reporter, cross, close, missing }: PluginPopoverProps & Target & { composer: PluginComposer; cross: boolean; missing: Insertion[] }) {
   const { username, request } = usePageRequest();
   const scope = useRef<Page["repository"] | undefined>(undefined);
   const readPage = useRpc(attachmentPage);
   const readItem = useRpc(attachmentItem);
   const search = useRpc(searchIssues);
-  const latest = useRef(composer);
-  latest.current = composer;
+  const toast = UI.useToast();
   const [text, setText] = useState("");
   const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const { colors } = theme;
   const results = useQuery({
     queryKey: ["cnb", host.id, workspaceId, "issue-search", username, query],
-    enabled: cross,
+    enabled: cross && !missing.length,
     queryFn: () => request((username) => search({ query, username })),
     retry: false, gcTime: 0, refetchOnWindowFocus: false,
   });
   const list = useInfiniteQuery({
-    enabled: !cross,
+    enabled: !cross && !missing.length,
     queryKey: ["cnb", host.id, workspaceId, "attachment", agentId, username, query],
     initialPageParam: { page: 1 } as Cursor,
     queryFn: ({ pageParam }) => request((username) => readPage({
@@ -127,14 +200,19 @@ function IssueList({ host, theme, layout, workspaceId, agentId, composer, insert
   });
 
   const selecting = useMutation({
-    mutationFn: ({ repository: expected, number, url }: Choice) => request(async (username) => {
+    mutationKey: writeKey(host.id, workspaceId, agentId),
+    mutationFn: ({ repository: expected, number, url }: Source) => writer.add(username, () => request(async (username) => {
       if (!url) return readItem({ workspaceId, username, expected, number });
       const { items: [item] } = await search({ query: url, username });
       if (!item || item.repository.id !== expected.id || item.repository.path !== expected.path || item.number !== number) {
         throw new Error("ISSUE 所属仓库已变化，请刷新搜索结果");
       }
       return item;
-    }),
+    }), reporter(expected.id, number), !!url),
+    onError(error, choice) {
+      console.error("cnb.prompt.add.failed", { workspaceId, agentId, repositoryId: choice.repository.id, number: choice.number });
+      toast.error(`ISSUE #${choice.number} 带入草稿未确认，${error.message}`);
+    },
     retry: false, gcTime: 0,
   });
   const { reset } = selecting;
@@ -189,38 +267,52 @@ function IssueList({ host, theme, layout, workspaceId, agentId, composer, insert
     }
   }
 
-  function change(choice: Choice, action: "add" | "remove", update: () => void) {
-    try {
-      update();
-    } catch (cause) {
-      console.error(`cnb.prompt.${action}.failed`, { workspaceId, agentId, repositoryId: choice.repository.id, number: choice.number });
-      setError(cause instanceof Error ? cause.message : String(cause));
-      return;
-    }
-    close();
-  }
-
-  function toggle(choice: Choice) {
+  function toggle(choice: Source) {
     if (selecting.isPending) return;
     setError("");
     const key = referenceKey(choice.repository.id, choice.number);
     const item = inserted.get(key);
-    if (item && hasIssuePrompt(latest.current.prompt, item)) {
-      change(choice, "remove", () => {
-        removeIssue(latest.current, item, inserted.values());
+    if (item && hasIssuePrompt(composer.prompt, item)) {
+      try {
+        removeIssue(composer, item, inserted.values());
         inserted.delete(key);
-      });
+        item.report?.("removed");
+        close();
+      } catch (cause) {
+        console.error("cnb.prompt.remove.failed", { workspaceId, agentId, repositoryId: choice.repository.id, number: choice.number });
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
       return;
     }
-    // Detaching this mutation on close or tab change also cancels the draft update.
-    selecting.mutate(choice, {
-      onSuccess(reference) {
-        change(choice, "add", () => {
-          const receipt = insertIssue(latest.current, reference);
-          inserted.set(receipt.key, receipt);
-        });
-      },
-    });
+    // Only close this particular popover if it is still observing the mutation.
+    selecting.mutate(choice, { onSuccess() {
+      close();
+      void composer.focus().catch(() => {
+        console.warn("cnb.prompt.focus.failed", { workspaceId, agentId, number: choice.number });
+        toast.error("ISSUE 已带入，请点击输入框继续输入");
+      });
+    } });
+  }
+
+  if (missing.length) {
+    if (missing.some(item => item.username !== username)) {
+      return <PullError theme={theme} error="CNB 账号已变化，请取消缺失的选择后重新选择 ISSUE" />;
+    }
+    return (
+      <ScrollView style={{ maxHeight: 230 }} keyboardShouldPersistTaps="handled">
+        <PullError theme={theme} error={error || selecting.error?.message} />
+        {missing.map(item => (
+          <View key={item.key} style={{ gap: 5, paddingVertical: 4 }}>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+              {item.repository.path}
+            </Text>
+            <ActionButton theme={theme} small fullWidth disabled={selecting.isPending}
+              label={`重新带入 ISSUE #${item.number}`}
+              onPress={() => toggle({ repository: item.repository, number: item.number, url: item.cross ? item.url : undefined })} />
+          </View>
+        ))}
+      </ScrollView>
+    );
   }
 
   return (
@@ -259,7 +351,7 @@ function IssueList({ host, theme, layout, workspaceId, agentId, composer, insert
                   selecting.variables.repository.id === repository.id;
                 return (
                   <Pressable key={key} accessibilityRole="button"
-                    accessibilityLabel={`#${number} ${label}${cross ? " " + repository.path : ""}${remove ? " 已选择，点击移除" : ""}`}
+                    accessibilityLabel={`#${number} ${label}${cross ? " " + repository.path : ""}${remove ? " 已选择，点击移除" : " 点击添加"}`}
                     accessibilityState={{ selected: !!remove, disabled: selecting.isPending }}
                     disabled={selecting.isPending} onPress={() => toggle(choice)}
                     style={({ pressed }) => ({
@@ -270,16 +362,12 @@ function IssueList({ host, theme, layout, workspaceId, agentId, composer, insert
                       <Text numberOfLines={2} style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>
                         <Text style={{ color: colors.foregroundMuted }}>#{number}  </Text>{label}
                       </Text>
-                      {remove || meta ? (
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                          {remove ? <UI.Icon name="Check" size={13} color={colors.statusSuccess} /> : null}
-                          {remove ? <Text style={{ color: colors.statusSuccess, fontSize: 11.5 }}>已选择</Text> : null}
-                          {meta ? <Text numberOfLines={1} ellipsizeMode={cross ? "middle" : "tail"} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 11.5 }}>{meta}</Text> : null}
-                        </View>
-                      ) : null}
+                      {meta ? <Text numberOfLines={1} ellipsizeMode={cross ? "middle" : "tail"}
+                        style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>{meta}</Text> : null}
                     </View>
-                    {remove ? <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>移除</Text>
-                      : <UI.Icon name={loading ? "Loader" : "Plus"} size={15} color={colors.foregroundMuted} />}
+                    <View style={{ width: 18, alignItems: "center", justifyContent: "center" }}>
+                      <UI.Icon name={loading ? "Loader" : remove ? "Minus" : "Plus"} size={15} color={colors.foregroundMuted} />
+                    </View>
                   </Pressable>
                 );
               })}
