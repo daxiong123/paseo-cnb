@@ -119,10 +119,32 @@ test("GenUI card links with a visible CNB URL open in the owning pane only", () 
   assert.equal(opened.length, 2);
 });
 
+test("Option/Alt+click opens CNB links in the plugin while other modifiers keep the host behavior", () => {
+  const { pane, scroll, message, better, opened, listen } = chat();
+  const stop = listen();
+  const accepted = ["prevent", "stop"];
+  assert.deepEqual(pane.click(label(better, issue), { altKey: true }), accepted);
+  assert.deepEqual(pane.click(hyperlink(message, pr), { altKey: true }), accepted);
+  const row = new ElementStub('[data-plugin-row="true"]', scroll, {
+    "data-history-row-id": JSON.stringify(["genui", "answer", "card"]), "data-message-id": "answer",
+  });
+  const card = Object.assign(new ElementStub('[role="link"]', row), { textContent: pr });
+  assert.deepEqual(pane.click(card, { altKey: true }), accepted);
+  assert.deepEqual(opened, [
+    { repository: "org/team/project", resource: "issues", number: "12345678901234567890" },
+    { repository: "org/team/project", resource: "pulls", number: "495" },
+    { repository: "org/team/project", resource: "pulls", number: "495" },
+  ]);
+  for (const options of [{ altKey: true, metaKey: true }, { altKey: true, ctrlKey: true }, { altKey: true, shiftKey: true }]) {
+    assert.deepEqual(pane.click(label(better, issue), options), []);
+  }
+  stop?.();
+});
+
 test("preserves external, modified, untrusted, non-message and unsupported clicks", () => {
   const { pane, scroll, message, better, opened, listen } = chat();
   listen();
-  for (const options of [{ metaKey: true }, { altKey: true }, { shiftKey: true }, { ctrlKey: true },
+  for (const options of [{ metaKey: true }, { shiftKey: true }, { ctrlKey: true },
     { button: 1 }, { button: 2 }, { defaultPrevented: true }, { isTrusted: false }]) {
     assert.deepEqual(pane.click(label(better, issue), options), []);
   }

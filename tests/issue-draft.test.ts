@@ -126,7 +126,12 @@ test("dismissal leaves the user draft and other same-number repository selection
 
 test("the Web send guard only handles submission in its own chat and cleans up both handlers", () => {
   const handlers = new Map<string, (event: object) => void>();
+  const autocomplete = { open: false };
+  const deck = {
+    querySelector: (selector: string) => selector.includes("composer-autocomplete-popover") && autocomplete.open ? {} : null,
+  };
   const pane = {
+    closest: (selector: string) => selector.includes("workspace-deck-entry") ? deck : null,
     addEventListener(name: string, handler: (event: object) => void, capture: boolean) {
       assert.equal(capture, true);
       handlers.set(name, handler);
@@ -160,6 +165,10 @@ test("the Web send guard only handles submission in its own chat and cleans up b
     { keyCode: 229 }, { isTrusted: false }, { defaultPrevented: true }]) {
     assert.equal(fire("keydown", input, overrides), 0);
   }
+  // Enter may be accepting a slash-command or file-mention completion, not sending.
+  autocomplete.open = true;
+  assert.equal(fire("keydown", input), 0);
+  autocomplete.open = false;
   assert.equal(fire("click", button(false)), 0);
   assert.equal(fire("click", button(true), { button: 2 }), 0);
   assert.equal(fire("keydown", { closest: () => ({ closest: () => ({}) }) }), 0);

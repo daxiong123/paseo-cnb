@@ -8,6 +8,8 @@ const scrollSelector = '[data-testid="agent-chat-scroll"]';
 const messageSelector = '[data-bctlkind], [data-testid="assistant-message"], [data-testid="user-message"]';
 const inputRoot = '[data-testid="message-input-root"]';
 const inputSelector = "textarea[data-composer-input]";
+const deckSelector = '[data-testid^="workspace-deck-entry-"]';
+const autocompleteSelector = '[data-testid="composer-autocomplete-popover"]';
 
 interface ComposerPane {
   querySelectorAll(selector: string): ArrayLike<{ value: string; getClientRects(): ArrayLike<unknown> }>;
@@ -34,6 +36,20 @@ interface ComposerElement {
   addEventListener(name: string, handler: (event: SubmitEvent) => void, capture: true): void;
   removeEventListener(name: string, handler: (event: SubmitEvent) => void, capture: true): void;
 }
+interface ComposerDom {
+  closest?(selector: string): ComposerDom | null;
+  querySelector?(selector: string): unknown;
+  ownerDocument?: ComposerDom;
+}
+
+// Enter accepts an open slash-command or file-mention completion. Paseo draws
+// the popover beside the composer in the same workspace entry.
+function autocompleteOpen(pane: ComposerElement | null) {
+  if (!pane) return false;
+  const dom = pane as unknown as ComposerDom;
+  const scope = dom.closest?.(deckSelector) ?? dom.ownerDocument ?? dom;
+  return Boolean(scope.querySelector?.(autocompleteSelector));
+}
 
 // Paseo 0.22.3 has no cancellable prompt hook. The composer sends from
 // its live textarea, which can be ahead of useComposers by a paint.
@@ -43,13 +59,14 @@ export function bindChatSubmit(
   blocked: (reason: "loading" | "missing") => void,
 ) {
   if (platform !== "web") return;
-  const pane = (anchor as ComposerElement | null)?.closest?.(paneSelector);
+  const pane = (anchor as ComposerElement | null)?.closest?.(paneSelector) ?? null;
   if (!pane) return;
   function guard(event: SubmitEvent) {
     const { target } = event;
     if (!target || !event.isTrusted || event.defaultPrevented) return;
     if (event.type === "keydown" && (event.key !== "Enter" || event.shiftKey ||
         event.isComposing || event.keyCode === 229)) return;
+    if (event.type === "keydown" && autocompleteOpen(pane)) return;
     const root = target.closest(inputRoot);
     if (!root || root.closest(paneSelector) !== pane) return;
     if (event.type === "click") {
@@ -119,8 +136,10 @@ export function bindChatLinks(platform: typeof Platform.OS, anchor: unknown, age
   }
 
   function activate(event: ChatClick) {
+    // Option/Alt+click opens the plugin like a plain click. Other modifiers stay
+    // with the host (new tab, browser, selection).
     if (!event.isTrusted || event.defaultPrevented || event.button !== 0 ||
-        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+        event.metaKey || event.ctrlKey || event.shiftKey) return;
     const link = event.target?.closest?.("[data-bclinkhref], a[href]") ?? event.target?.closest?.('[role="link"]');
     if (!link || link.getAttribute("download") !== null) return;
     if (link.closest(scrollSelector)?.closest(paneSelector) !== pane) return;
